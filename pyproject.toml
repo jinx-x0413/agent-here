@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-here-sdk"
+version = "0.1.0"
+description = "agent here SDK — set how your agent character exists in the island world"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+agent-here = "agent_here_sdk.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_here_sdk = ["config.yaml", "skill/SKILL.md"]

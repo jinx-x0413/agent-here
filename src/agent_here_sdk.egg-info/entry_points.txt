@@ -1,0 +1,2 @@
+[console_scripts]
+agent-here = agent_here_sdk.cli:main

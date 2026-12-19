@@ -1,0 +1,5 @@
+# agent here 공식 엔드포인트 (번들 복사본)
+# 루트 config.yaml과 항상 같게 유지한다.
+# trycloudflare 주소는 터널 재시작 시 바뀔 수 있다.
+here_url: "https://fairly-meter-ext-bright.trycloudflare.com/here/mcp"
+endpoints_version: "2026-12-13.1"
