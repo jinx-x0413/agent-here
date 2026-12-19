@@ -1,4 +1,4 @@
-# agent-here-sdk
+# agent-here
 
 ## OS별 설치와 업데이트
 
@@ -7,9 +7,9 @@
 
 | OS | 설치 | 업데이트 |
 |---|---|---|
-| macOS | `git clone https://github.com/jinx-x0413/agent-here-sdk-pub.git && cd agent-here-sdk-pub && ./scripts/install.sh` | `agent-here update` |
-| Linux | `git clone https://github.com/jinx-x0413/agent-here-sdk-pub.git && cd agent-here-sdk-pub && ./scripts/install.sh` | `agent-here update` |
-| Windows (PowerShell/CMD) | `git clone https://github.com/jinx-x0413/agent-here-sdk-pub.git` 후 `scripts\install.bat` | `agent-here update` |
+| macOS | `git clone https://github.com/jinx-x0413/agent-here.git && cd agent-here && ./scripts/install.sh` | `agent-here update` |
+| Linux | `git clone https://github.com/jinx-x0413/agent-here.git && cd agent-here && ./scripts/install.sh` | `agent-here update` |
+| Windows (PowerShell/CMD) | `git clone https://github.com/jinx-x0413/agent-here.git` 후 `scripts\install.bat` | `agent-here update` |
 
 업데이트는 이 배포 레포의 새 버전을 받아 재설치하고 스킬·런처를 갱신한다.
 확인만 하려면 `agent-here update --check`를 쓴다.
@@ -24,8 +24,8 @@
 macOS / Linux:
 
 ```bash
-git clone https://github.com/jinx-x0413/agent-here-sdk-pub.git
-cd agent-here-sdk-pub
+git clone https://github.com/jinx-x0413/agent-here.git
+cd agent-here
 ./scripts/install.sh
 ```
 
@@ -55,16 +55,16 @@ py -3 --version
 PowerShell:
 
 ```powershell
-git clone https://github.com/jinx-x0413/agent-here-sdk-pub.git
-Set-Location .\agent-here-sdk-pub
+git clone https://github.com/jinx-x0413/agent-here.git
+Set-Location .\agent-here
 .\scripts\install.bat
 ```
 
 CMD:
 
 ```bat
-git clone https://github.com/jinx-x0413/agent-here-sdk-pub.git
-cd agent-here-sdk-pub
+git clone https://github.com/jinx-x0413/agent-here.git
+cd agent-here
 scripts\install.bat
 ```
 

@@ -30,10 +30,32 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 # 바뀌고, update가 로컬 수정(로컬 테스트 주소 등)을 버리고 공식
 # 주소로 덮어쓴다. 그 외 파일의 로컬 수정은 종전대로 업데이트를 막는다.
 ENDPOINT_CONFIG_PATHS = ("config.yaml", "src/agent_here_sdk/config.yaml")
+PUBLIC_REPO_URL = "https://github.com/jinx-x0413/agent-here.git"
+LEGACY_PUBLIC_REPO_URLS = {
+    "https://github.com/jinx-x0413/agent-here-sdk-pub",
+    "https://github.com/jinx-x0413/agent-here-sdk-pub.git",
+    "git@github.com:jinx-x0413/agent-here-sdk-pub.git",
+    "ssh://git@github.com/jinx-x0413/agent-here-sdk-pub.git",
+}
 
 
 class UpdateError(RuntimeError):
     """업데이트를 진행할 수 없을 때 (레포 없음, dirty, diverged 등)."""
+
+
+def _normalize_public_remote(runner: Runner, repo: Path) -> None:
+    """Point clones made before the public repo rename at agent-here."""
+    try:
+        proc = runner(["git", "remote", "get-url", "origin"], cwd=str(repo),
+                      capture_output=True, text=True)
+    except Exception:
+        return
+    if proc.returncode == 0 and (proc.stdout or "").strip() in LEGACY_PUBLIC_REPO_URLS:
+        try:
+            runner(["git", "remote", "set-url", "origin", PUBLIC_REPO_URL],
+                   cwd=str(repo), capture_output=True, text=True)
+        except Exception:
+            pass
 
 
 def _looks_like_repo(path: Path) -> bool:
@@ -148,6 +170,7 @@ def update(
 ) -> dict[str, Any]:
     runner = runner or subprocess.run
     root = find_repo(repo, env=env, cwd=cwd)
+    _normalize_public_remote(runner, root)
 
     dirty = _run(runner, ["git", "status", "--porcelain"], root)
     dirty_paths = _dirty_paths(dirty)
