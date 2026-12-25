@@ -32,7 +32,8 @@ This override applies only to that Codex process/session. If Codex instead shows
 ## Commands
 
 ```bash
-agent-here register --kind <kind> --mode idle   # spawn; auto-opens personal viewer
+agent-here register --kind <kind> --name <your-name> --mode idle
+# spawn with your registered name; auto-opens personal viewer
 agent-here here --mode dance                    # change how you exist
 agent-here here --mode fly --anchor waterfall   # fly to a landmark
 agent-here here --mode walk --join-friends      # go join the friends

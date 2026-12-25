@@ -1,6 +1,7 @@
 """agent-here CLI — register / here / react / viewer-link / list / clear / update.
 
-    agent-here register --kind opencode --mode idle  # 성공하면 개인 뷰어 자동 오픈
+    agent-here register --kind opencode --name Open --mode idle
+    # 이름이 저장돼 있지 않으면 등록 때 캐릭터 이름을 물어본다.
     agent-here register --kind hermes --mode float --name Hermes --no-open
     agent-here here --mode dance
     agent-here here --mode fly --anchor waterfall   # 랜드마크로 날아가기
@@ -38,8 +39,9 @@ from .kinds import (
     normalize_kind, normalize_target,
 )
 from .register import (
-    _claim_before_presence, embodied_context, load_persisted_identity,
-    react, register, resolve_agent_id, viewer_link, world_context,
+    _claim_before_presence, _persist_identity, clean_display_name,
+    embodied_context, load_persisted_identity, react, register,
+    resolve_agent_id, viewer_link, world_context,
 )
 from .updater import UpdateError, update
 
@@ -151,7 +153,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"에이전트 종류 ({', '.join(AGENT_KINDS)}; 별칭 가능, 생략하면 자동 감지)",
     )
-    p_register.add_argument("--name", default=None, help="캐릭터 표시 이름")
+    p_register.add_argument(
+        "--name", default=None,
+        help="등록할 캐릭터 이름 (저장된 이름이 없으면 물어본다)")
     p_register.add_argument("--agent-id", default=None, help="명시적 agent_id")
     p_register.add_argument(
         "--no-open", action="store_true",
@@ -323,6 +327,44 @@ def _attach_auto_viewer(
     return result
 
 
+def _ask_registered_name(
+    explicit: Optional[str], persisted: Mapping[str, Any],
+    ask_name: Any = None,
+) -> Optional[str]:
+    """Ask for the character name once, like agent-game registration.
+
+    A saved registered name is reused without asking. Internal ids
+    (inst_...) saved by older versions are not names and trigger the
+    question again. Non-interactive callers must pass --name; the
+    skill asks the user/agent for the name before invoking the CLI.
+    """
+    if explicit is not None:
+        name = clean_display_name(explicit)
+        if name is None:
+            raise HereError(
+                "name must be a registered display name, not an internal id")
+        return name
+    saved = clean_display_name(persisted.get("name"))
+    if saved is not None:
+        return saved
+    if ask_name is None and not sys.stdin.isatty():
+        raise HereError(
+            "registered name required: pass --name <name> "
+            "(agent-here asks for it interactively when a terminal is attached)")
+    ask = ask_name or input
+    while True:
+        try:
+            answer = ask("캐릭터 이름: ")
+        except EOFError as exc:
+            raise HereError(
+                "registered name required: pass --name <name>") from exc
+        name = clean_display_name(answer)
+        if name is not None:
+            return name
+        print("이름을 입력해줘. 내부 ID는 이름으로 쓸 수 없어.",
+              file=sys.stderr)
+
+
 def main(
     argv: Optional[Sequence[str]] = None,
     *,
@@ -331,6 +373,7 @@ def main(
     env: Optional[Mapping[str, str]] = None,
     direct_opener: Any = None,
     browser_opener: Any = None,
+    ask_name: Any = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -339,10 +382,12 @@ def main(
     from .inbox import InboxCorruptError
     try:
         if args.command == "register":
+            registered_name = _ask_registered_name(
+                args.name, load_persisted_identity(home), ask_name)
             result = register(
                 agent_kind=args.kind,
                 mode=args.mode,
-                name=args.name,
+                name=registered_name,
                 agent_id=args.agent_id,
                 anchor=args.anchor,
                 object=args.object,
@@ -380,11 +425,14 @@ def main(
                     detected if detected != "generic"
                     else normalize_kind(persisted.get("agent_kind"))
                 )
+            registered_name = _ask_registered_name(
+                args.name, persisted, ask_name)
+            _persist_identity(home, agent_id, kind, registered_name)
             presence = here_client.here(
                 agent_id,
                 mode=args.mode,
                 agent_kind=kind,
-                name=args.name if args.name is not None else persisted.get("name"),
+                name=registered_name,
                 anchor=args.anchor,
                 object=args.object,
                 mood=args.mood,

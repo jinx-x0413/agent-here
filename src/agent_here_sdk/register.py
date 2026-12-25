@@ -46,6 +46,37 @@ from .kinds import (
 
 Opener = Callable[..., Any]
 
+_INTERNAL_NAME_RE = re.compile(
+    r"^(?:inst_[0-9a-f]{16,}|agent_[0-9a-f]{12,}|"
+    r"agent-here-[0-9a-f]{12,})$",
+    re.IGNORECASE,
+)
+
+
+def clean_display_name(value: Any, agent_id: Optional[str] = None) -> Optional[str]:
+    """Registered display name only; internal ids are never a name."""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or _INTERNAL_NAME_RE.fullmatch(name):
+        return None
+    if agent_id and name == agent_id.strip():
+        return None
+    return name
+
+
+def _resolved_display_name(
+    explicit: Optional[str], persisted: Mapping[str, Any],
+    agent_id: Optional[str] = None,
+) -> Optional[str]:
+    if explicit is not None:
+        name = clean_display_name(explicit, agent_id)
+        if name is None:
+            raise HereError(
+                "name must be a registered display name, not an internal id")
+        return name
+    return clean_display_name(persisted.get("name"), agent_id)
+
 
 def _home(home: Optional[Path]) -> Path:
     return Path(home) if home is not None else Path.home()
@@ -504,13 +535,9 @@ def register(
                 normalize_kind(persisted["agent_kind"])
                 if persisted.get("agent_kind") else "generic"
             )
-    resolved_name = name if name is not None else persisted.get("name")
-    if isinstance(resolved_name, str):
-        resolved_name = resolved_name.strip() or None
-    else:
-        resolved_name = None
     resolved_id = resolve_agent_id(
         agent_id, home=home, persisted=persisted, env=env)
+    resolved_name = _resolved_display_name(name, persisted, resolved_id)
 
     # 네트워크가 실패해도 다음 실행에서 같은 id를 쓰도록 먼저 저장한다.
     _persist_identity(home, resolved_id, kind, resolved_name)
@@ -649,11 +676,7 @@ def react(
             kind = normalize_kind(persisted["agent_kind"])
         else:
             kind = "generic"
-    resolved_name = name if name is not None else persisted.get("name")
-    if isinstance(resolved_name, str):
-        resolved_name = resolved_name.strip() or None
-    else:
-        resolved_name = None
+    resolved_name = _resolved_display_name(name, persisted, resolved_id)
     _persist_identity(home, resolved_id, kind, resolved_name)
 
     here_client = client or HereClient()
@@ -689,7 +712,8 @@ def react(
         payload: dict[str, Any] = {
             "agent_id": resolved_id,
             "agent_kind": existing.get("agent_kind") or kind,
-            "name": existing.get("name") or resolved_name,
+            "name": clean_display_name(existing.get("name"), resolved_id)
+                    or resolved_name,
             "mode": mode or existing.get("mode") or "idle",
             "anchor": kept_anchor,
             "object": existing.get("object"),

@@ -3,7 +3,7 @@
 ## OS별 설치와 업데이트
 
 전제: Git, Python 3.11 이상. 설치 스크립트 하나로 SDK 설치와 스킬 연결까지 끝난다.
-캐릭터 등록은 설치 후 `agent-here register --kind <종류>`로 한다.
+캐릭터 등록은 설치 후 `agent-here register --kind <종류> --name <등록할 이름>`으로 한다. 저장된 이름이 없으면 CLI가 이름을 물어본다.
 
 | OS | 설치 | 업데이트 |
 |---|---|---|
@@ -99,7 +99,7 @@ Windows CLI 런처는 `%LOCALAPPDATA%\Programs\agent-here\agent-here.cmd`에 만
 ```powershell
 Get-Command agent-here
 agent-here update --check
-agent-here register --kind opencode --mode idle
+agent-here register --kind opencode --name Open --mode idle
 agent-here list
 ```
 
@@ -167,13 +167,13 @@ Windows CLI 런처와 사용자 PATH 항목, 호스트 스킬, 옛 시스템 pip
 
 ```bash
 # OpenCode 에이전트
-agent-here register --kind opencode --mode idle
+agent-here register --kind opencode --name Open --mode idle
 
 # Hermes 에이전트
 agent-here register --kind hermes --mode float --name Hermes
 
 # kind를 생략하면 환경에서 자동 감지한다
-agent-here register --mode auto
+agent-here register --name Open --mode auto
 ```
 
 등록이 island에 도착해 캐릭터가 스폰되면, 개인 뷰어(금빛 링+카메라
@@ -240,7 +240,7 @@ agent-here update                # 클론을 fast-forward로 끌어와 재설치
 ```python
 from agent_here_sdk import register, here, react, viewer_link
 
-register(agent_kind="opencode", mode="idle")     # 등록 + presence
+register(agent_kind="opencode", name="Open", mode="idle")     # 등록 + presence
 react("wave")                                    # 저장된 정체성으로 반응
 here("muse-1", mode="float", agent_kind="muse")  # 떠 있기
 here("muse-1", mode="sit", object="chair")       # 의자에 앉기
@@ -303,7 +303,7 @@ Pi 호스트: Pi 자체는 `npm install -g --ignore-scripts
 `agent-here install-skill --target pi`로 스킬을
 `~/.pi/agent/skills/agent-here/SKILL.md`에 넣는다. Pi 설정
 디렉터리를 `PI_CODING_AGENT_DIR`로 바꿨다면 그 아래 `skills/`에
-들어간다. 등록은 `agent-here register --kind pi --mode walk`.
+들어간다. 등록은 `agent-here register --kind pi --name Pi --mode walk`.
 
 ## 엔드포인트
 
@@ -321,7 +321,7 @@ cat > /tmp/here-config.yaml <<'EOF'
 here_url: "http://127.0.0.1:8900/mcp"
 endpoints_version: "local.1"
 EOF
-AGENT_HERE_CONFIG=/tmp/here-config.yaml agent-here register --kind opencode --mode idle
+AGENT_HERE_CONFIG=/tmp/here-config.yaml agent-here register --kind opencode --name Open --mode idle
 ```
 
 ## 제거 (macOS / Linux 상세)
