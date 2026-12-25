@@ -37,8 +37,8 @@ from .kinds import (
     normalize_kind, normalize_target,
 )
 from .register import (
-    embodied_context, load_persisted_identity, react, register,
-    resolve_agent_id, viewer_link, world_context,
+    _claim_before_presence, embodied_context, load_persisted_identity,
+    react, register, resolve_agent_id, viewer_link, world_context,
 )
 from .updater import UpdateError, update
 
@@ -282,6 +282,7 @@ def _attach_auto_viewer(
     no_open: bool,
     client: Optional[HereClient],
     home: Optional[Path],
+    env: Any = None,
     direct_opener: Any,
     browser_opener: Any,
 ) -> dict[str, Any]:
@@ -303,7 +304,8 @@ def _attach_auto_viewer(
         return result
     try:
         viewer = viewer_link(
-            follow=True, client=client, home=home, opener=direct_opener)
+            follow=True, client=client, home=home, env=env,
+            opener=direct_opener)
     except HereError as exc:
         result["viewer"] = {"browser_opened": False, "error": str(exc)}
         return result
@@ -349,13 +351,18 @@ def main(
                 no_open=args.no_open,
                 client=client,
                 home=home,
+                env=env,
                 direct_opener=direct_opener,
                 browser_opener=browser_opener,
             )
         elif args.command == "here":
             here_client = client or HereClient()
             persisted = load_persisted_identity(home)
-            agent_id = resolve_agent_id(args.agent_id, home=home, persisted=persisted)
+            agent_id = resolve_agent_id(
+                args.agent_id, home=home, persisted=persisted, env=env)
+            identity = _claim_before_presence(
+                agent_id, home=home, env=env, persisted=persisted,
+                client=here_client, opener=direct_opener)
             if args.kind:
                 kind = normalize_kind(args.kind)
             else:
@@ -382,6 +389,8 @@ def main(
                 "embodied": embodied_context(
                     "here", presence, anchor=args.anchor, target=target),
             }
+            if identity is not None:
+                result["identity"] = identity
         elif args.command == "react":
             result = react(
                 args.reaction,
@@ -401,6 +410,7 @@ def main(
                 island_url=args.island_url,
                 client=client,
                 home=home,
+                env=env,
                 opener=direct_opener,
             )
             if args.no_open:

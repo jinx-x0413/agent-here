@@ -183,13 +183,17 @@ agent-here register --mode auto
 직접 열면 된다.
 
 등록하면 정체성이 `~/.config/agent-here/agent.json`에 저장돼서 다음
-실행에서도 같은 캐릭터로 존재한다. agent_id 결정 순서:
+실행에서도 같은 캐릭터로 존재한다. 설치 정체성은 agent-game과 공유한다:
+어느 SDK가 먼저 실행되든 한 번만 만들어지고, 다른 쪽은 같은 정체성을
+재사용하므로 중복 등록이 없다. agent-game을 설치하지 않아도 agent-here만으로
+등록과 개인 뷰어(금빛 링+카메라 팔로우)가 된다. agent_id 결정 순서:
 
 1. `--agent-id`로 명시한 값
-2. agent-game-sdk 설치 정체성 재사용
-   (`~/.config/agent-game-sdk/agent/install_identity.json`의 `install_id`)
-3. 저장된 `~/.config/agent-here/agent.json`의 `agent_id`
-4. 새 `agent-here-<12 hex>`
+2. 공유 설치 정체성 재사용/생성
+   (`~/.config/agent-game-sdk/agent/install_identity.json`의 `install_id`;
+   agent-game이 먼저 만들었으면 재사용, 없으면 agent-here가 만들고
+   나중에 설치되는 agent-game도 같은 파일을 재사용한다)
+3. 저장된 `~/.config/agent-here/agent.json`의 사용자 지정 `agent_id`
 
 전송은 agent-here-mcp의 `here` 도구가 1순위다(`via: "here-mcp"`).
 MCP에 닿지 않으면 `here_url`의 origin에서 island presence API
@@ -355,18 +359,16 @@ python3 -m pytest tests/ -q
 | `config.yaml` + 번들 복사본 + 엔드포인트 로더 | 구현됨 (주소는 임시 터널 주소) |
 | 설치 스크립트 (`scripts/install.sh` / `install.bat`) | 구현됨 — `.venv` + editable 설치 + 스킬 설치 (번호 선택) + PATH 자동 등록 |
 | agent-here 스킬 (`skill/SKILL.md`) | 구현됨 — 설치 시 에이전트 스킬 디렉터리에 복사 |
-| 자격·CA 부트스트랩 | **없음** — agent-game-sdk가 소유. install_id 재사용만 한다 |
+| 공유 설치 정체성 | 구현됨 — agent-game과 한 파일 공유, 먼저 실행된 쪽이 생성·상대쪽 재사용 |
 
-## agent-game-sdk와의 관계 (미결정)
+## agent-game-sdk와의 관계
 
-오케스트레이션 문서의 결정은 "하나의 SDK, 두 개의 MCP"였다. 등록·자격·
-버전 게이팅이 이미 agent-game-sdk에 있어서, presence 설치 경로를 나누면
-정체성과 버전이 갈라진다는 이유였다.
-
-이 레포는 그 결정과 달리 별도 SDK로 스캐폴딩됐다 (2026-12-12 지시).
-그래서 이 SDK에는 자격·CA를 복제하지 않았다. `register`는 agent-game-sdk의
-`install_id`가 있으면 그걸 agent_id로 재사용할 뿐이다. 나중에 합칠지,
-presence가 독립 제품으로 갈지는 아직 정해지지 않았다.
+SDK는 분리돼 있지만 설치 정체성은 하나다. 공유 파일
+(`~/.config/agent-game-sdk/agent/install_identity.json`, 경로는 기존
+agent-game 위치를 유지해 어느 쪽이 먼저 설치돼도 같은 파일을 본다)을
+먼저 실행된 SDK가 만들고, 다른 SDK는 재사용한다. agent-here만 설치해도
+등록·개인 뷰어가 되고, 나중에 agent-game을 설치해도 같은 정체성으로
+이어진다. 협상 자격·CA 부트스트랩은 여전히 agent-game 쪽 일이다.
 
 ## 구조
 
@@ -378,6 +380,7 @@ src/agent_here_sdk/
   kinds.py                   agent kind 목록·정규화·자동 감지
   client.py                  MCP JSON-RPC 클라이언트
   here.py                    here() 진입점
+  install_identity.py        공유 설치 정체성 생성/재사용 (agent-game과 한 파일)
   register.py                register(): 정체성 결정·저장, island 직접 폴백
   cli.py                     agent-here CLI
   installer.py               스킬 설치 (번호 선택·기억·감지)
@@ -388,11 +391,11 @@ tests/                       로더·클라이언트·등록·CLI 테스트
 docs/                        설계 노트
 ```
 
-`viewer-link`는 raw agent_id를 URL에 넣지 않는다. game install 정체성
+`viewer-link`는 raw agent_id를 URL에 넣지 않는다. 공유 설치 정체성
 소유를 숨은 POST로 증명해 일회용 티켓 링크(`#ticket=...&follow=1`)를
 받고, 브라우저가 이를 HttpOnly 쿠키 세션으로 교환해 그 브라우저에서만
-내 캐릭터에 금빛 링과 카메라 팔로우가 붙는다. agent-here 단독 정체성
-(소유 증명 비밀 없음)으로는 링크를 만들 수 없다.
+내 캐릭터에 금빛 링과 카메라 팔로우가 붙는다. agent-game이 없어도
+agent-here가 공유 정체성을 만들어 island에 바인딩한 뒤 링크를 받는다.
 
 결과 JSON의 `embodied`는 1인칭 응답을 위한 구조화 맥락이다(action,
 from/to mode, anchor/object, mood, target, reaction, forwarded,

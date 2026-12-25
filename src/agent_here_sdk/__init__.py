@@ -14,15 +14,26 @@ from .kinds import (
     normalize_reaction,
     normalize_target,
 )
-from .register import embodied_context, react, register, viewer_link, world_context
+from .install_identity import ensure_install_identity, load_install_identity
+from .register import (
+    claim_install_identity,
+    embodied_context,
+    react,
+    register,
+    viewer_link,
+    world_context,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "here",
     "react",
     "register",
     "viewer_link",
+    "claim_install_identity",
+    "ensure_install_identity",
+    "load_install_identity",
     "world_context",
     "embodied_context",
     "detect_agent_kind",

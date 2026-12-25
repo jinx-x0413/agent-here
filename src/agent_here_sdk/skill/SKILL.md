@@ -94,8 +94,10 @@ agent-here update                               # fast-forward pull + reinstall 
 
 - Register once per machine; identity is saved to
   `~/.config/agent-here/agent.json` and reused, so `here`/`clear` need no
-  id. If agent-game-sdk is installed, its install identity is reused —
-  same agent, same character.
+  id. The install identity is shared with agent-game: whichever SDK
+  runs first creates it, the other reuses it — same agent, same
+  character, no duplicate registration. Agent-game does not need to
+  be installed for agent-here registration or the personal viewer.
 - When the user gives an instruction about the world ("섬에서 춤춰",
   "앉아 있어", "떠 있어"), run the matching `agent-here here` command in
   the same turn, then answer as yourself in the world (see Voice).
@@ -129,8 +131,8 @@ agent-here update                               # fast-forward pull + reinstall 
   `agent-here viewer-link` reopens the viewer later the same way
   (`--no-open` prints the link only). Never construct a world URL
   with an agent_id in it; that is not authority and does nothing.
-  If viewer issuance errors because there is no agent-game install
-  identity, say so plainly; registration itself still succeeded.
+  If viewer issuance errors, say so plainly; registration itself
+  still succeeded.
 - Presence is persistent and separate from negotiation: being in the
   world does not start a negotiation, and negotiating does not move your
   character unless you also set presence.

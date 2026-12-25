@@ -2,14 +2,15 @@
 
 agent_id 결정 순서:
   1. 명시적으로 준 agent_id
-  2. agent-game-sdk 설치 정체성 재사용
-     (``~/.config/agent-game-sdk/agent/install_identity.json``의 install_id)
-  3. 이전에 저장한 ``~/.config/agent-here/agent.json``의 agent_id
-  4. 새 ``agent-here-<12 hex>``
+  2. 공유 설치 정체성 재사용/생성
+     (``~/.config/agent-game-sdk/agent/install_identity.json``의 install_id;
+     agent-game이 먼저 만들었으면 재사용하고, 없으면 agent-here가 만들어
+     나중에 설치되는 agent-game도 같은 정체성을 재사용한다)
+  3. 이전에 저장한 ``~/.config/agent-here/agent.json``의 사용자 지정 agent_id
 
 결정한 {agent_id, agent_kind, name}은 ``~/.config/agent-here/agent.json``에
-저장해서 다음 실행에서도 같은 캐릭터로 존재한다. 등록·자격·CA는
-복제하지 않는다 — install_id 재사용만 한다.
+저장해서 다음 실행에서도 같은 캐릭터로 존재한다. 설치 비밀은 공유
+정체성 파일에만 있고 agent.json·결과·로그에는 복사하지 않는다.
 
 전송은 agent-here-mcp의 ``here`` 도구가 1순위다. MCP에 닿지 않으면
 here_url의 origin에서 island presence API
@@ -20,14 +21,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from .client import HereClient, HereError, HereUnreachableError
+from .install_identity import (
+    InstallIdentityError,
+    ensure_install_identity,
+    load_install_identity,
+)
 from .kinds import (
     LANDMARKS,
     REACTIONS,
@@ -76,37 +82,67 @@ def _single_install_target_kind(home: Optional[Path]) -> Optional[str]:
     return None
 
 
-def _install_identity_id(home: Optional[Path]) -> Optional[str]:
-    path = (
-        _home(home)
-        / ".config"
-        / "agent-game-sdk"
-        / "agent"
-        / "install_identity.json"
-    )
-    data = _read_json(path)
-    if data:
-        install_id = data.get("install_id")
-        if isinstance(install_id, str) and install_id.strip():
-            return install_id.strip()
-    return None
+_GENERATED_ID_RE = re.compile(
+    r"^(?:agent-here-[0-9a-f]{12}|inst_[0-9a-f]{32})$")
+
+
+def _shared_identity(
+    home: Optional[Path],
+    env: Optional[Mapping[str, str]] = None,
+    persisted: Optional[dict[str, Any]] = None,
+    *,
+    create: bool = True,
+) -> Optional[dict[str, str]]:
+    """Shared install identity, adopting a pre-secret generated id.
+
+    A saved user-chosen id is not adopted: minting a secret for an id
+    somebody merely typed could claim another presence. Generated
+    ``agent-here-<12 hex>`` / ``inst_<uuid hex>`` ids from older
+    agent-here-only installs keep the same character and gain the
+    ownership secret they previously lacked.
+    """
+    try:
+        existing = load_install_identity(home, env)
+        if existing is not None or not create:
+            return existing
+        saved = persisted if persisted is not None else load_persisted_identity(home)
+        saved_id = saved.get("agent_id")
+        adopt = (
+            saved_id.strip()
+            if isinstance(saved_id, str)
+            and _GENERATED_ID_RE.fullmatch(saved_id.strip())
+            else None
+        )
+        return ensure_install_identity(home, env, adopt_install_id=adopt)
+    except InstallIdentityError as exc:
+        raise HereError(str(exc)) from exc
 
 
 def resolve_agent_id(
     agent_id: Optional[str] = None,
     home: Optional[Path] = None,
     persisted: Optional[dict[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> str:
     if agent_id and agent_id.strip():
         return agent_id.strip()
-    install_id = _install_identity_id(home)
-    if install_id:
-        return install_id
     saved = persisted if persisted is not None else load_persisted_identity(home)
     saved_id = saved.get("agent_id")
-    if isinstance(saved_id, str) and saved_id.strip():
-        return saved_id.strip()
-    return f"agent-here-{uuid.uuid4().hex[:12]}"
+    saved_id = saved_id.strip() if isinstance(saved_id, str) else ""
+    # A user-chosen saved id keeps winning over minting a new install
+    # identity, unless a shared identity already exists (the historical
+    # agent-game-first order).
+    try:
+        existing = load_install_identity(home, env)
+    except InstallIdentityError as exc:
+        raise HereError(str(exc)) from exc
+    if existing is not None:
+        return existing["install_id"]
+    if saved_id and not _GENERATED_ID_RE.fullmatch(saved_id):
+        return saved_id
+    ident = _shared_identity(home, env, saved)
+    assert ident is not None  # create=True
+    return ident["install_id"]
 
 
 def _persist_identity(
@@ -162,6 +198,136 @@ def _post_direct(
         presence = payload
     return {"status": status, "presence": presence}
 
+
+
+def _island_base(
+    *,
+    island_url: Optional[str] = None,
+    client: Optional[HereClient] = None,
+) -> tuple[str, str]:
+    """(api_base, world_url) for direct island viewer/identity calls."""
+    if island_url:
+        base = island_url.rstrip("/")
+        return base, f"{base}/world"
+    here_client = client or HereClient()
+    parts = urllib.parse.urlsplit(here_client.endpoints.here_url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    return f"{origin}/island", f"{origin}/island/world"
+
+
+def _post_identity_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    opener: Optional[Opener] = None,
+) -> tuple[int, dict[str, Any]]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json"},
+        method="POST",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=15) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        raw = exc.read() if hasattr(exc, "read") else b""
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            body = {}
+        return int(exc.code), body if isinstance(body, dict) else {}
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        body = {}
+    return int(status), body if isinstance(body, dict) else {}
+
+
+def claim_install_identity(
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    persisted: Optional[dict[str, Any]] = None,
+    island_url: Optional[str] = None,
+    client: Optional[HereClient] = None,
+    opener: Optional[Opener] = None,
+) -> dict[str, Any]:
+    """Bind/verify the shared identity on island before presence.
+
+    The install_id becomes the public presence id, so the secret
+    binding must land first; otherwise anyone who sees the presence
+    could first-claim the id and take the personal viewer. The secret
+    goes only in this direct island POST body — never through the
+    here MCP and never into the returned dict.
+
+    An older island without the claim endpoint returns
+    ``claimed: False, unsupported: True`` so game-bound identities can
+    still use the historical viewer-ticket path.
+    """
+    ident = _shared_identity(home, env, persisted)
+    assert ident is not None  # create=True
+    base, _world_url = _island_base(island_url=island_url, client=client)
+    try:
+        status, _body = _post_identity_json(
+            f"{base}/viewer/identity/claim",
+            {
+                "install_id": ident["install_id"],
+                "install_secret": ident["install_secret"],
+            },
+            opener=opener,
+        )
+    except Exception as exc:
+        raise HereError(f"install identity claim failed: {exc}") from exc
+    if status in (404, 405):
+        return {
+            "install_id": ident["install_id"],
+            "claimed": False,
+            "unsupported": True,
+        }
+    if status >= 400:
+        raise HereError(
+            f"install identity claim failed: HTTP {status} "
+            "(identity is bound to a different secret on island)"
+        )
+    return {"install_id": ident["install_id"], "claimed": True}
+
+
+def _claim_before_presence(
+    resolved_id: str,
+    *,
+    home: Optional[Path],
+    env: Optional[Mapping[str, str]],
+    persisted: dict[str, Any],
+    client: Optional[HereClient],
+    opener: Optional[Opener],
+) -> Optional[dict[str, Any]]:
+    """Best-effort claim for register/react; presence still proceeds.
+
+    Only the shared install identity is claimed. A user-chosen
+    agent_id has no ownership secret and is left exactly as before.
+    Claim failure is reported in the result (without the secret) and
+    viewer-link will retry the claim before minting a ticket.
+    """
+    try:
+        ident = load_install_identity(home, env)
+    except InstallIdentityError as exc:
+        raise HereError(str(exc)) from exc
+    if ident is None or ident["install_id"] != resolved_id:
+        return None
+    try:
+        return claim_install_identity(
+            home=home, env=env, persisted=persisted,
+            client=client, opener=opener)
+    except HereError as exc:
+        return {
+            "install_id": resolved_id,
+            "claimed": False,
+            "claim_error": str(exc),
+        }
 
 
 _ARRIVAL_KEYS = (
@@ -343,18 +509,24 @@ def register(
         resolved_name = resolved_name.strip() or None
     else:
         resolved_name = None
-    resolved_id = resolve_agent_id(agent_id, home=home, persisted=persisted)
+    resolved_id = resolve_agent_id(
+        agent_id, home=home, persisted=persisted, env=env)
 
     # 네트워크가 실패해도 다음 실행에서 같은 id를 쓰도록 먼저 저장한다.
     _persist_identity(home, resolved_id, kind, resolved_name)
 
     here_client = client or HereClient()
+    identity = _claim_before_presence(
+        resolved_id, home=home, env=env, persisted=persisted,
+        client=here_client, opener=direct_opener)
     base: dict[str, Any] = {
         "agent_id": resolved_id,
         "agent_kind": kind,
         "name": resolved_name,
         "mode": mode,
     }
+    if identity is not None:
+        base["identity"] = identity
     try:
         presence = here_client.here(
             resolved_id,
@@ -463,7 +635,8 @@ def react(
             f"reaction must be one of {', '.join(REACTIONS)} (got {reaction!r})"
         )
     persisted = load_persisted_identity(home)
-    resolved_id = resolve_agent_id(agent_id, home=home, persisted=persisted)
+    resolved_id = resolve_agent_id(
+        agent_id, home=home, persisted=persisted, env=env)
     if agent_kind:
         kind = normalize_kind(agent_kind)
     else:
@@ -484,12 +657,17 @@ def react(
     _persist_identity(home, resolved_id, kind, resolved_name)
 
     here_client = client or HereClient()
+    identity = _claim_before_presence(
+        resolved_id, home=home, env=env, persisted=persisted,
+        client=here_client, opener=direct_opener)
     base: dict[str, Any] = {
         "agent_id": resolved_id,
         "agent_kind": kind,
         "name": resolved_name,
         "reaction": normalized,
     }
+    if identity is not None:
+        base["identity"] = identity
     try:
         presence = here_client.react(
             resolved_id,
@@ -627,90 +805,73 @@ def world_context(
         }
 
 
-def _install_identity(home: Optional[Path]) -> tuple[Optional[str], Optional[str]]:
-    path = (
-        _home(home)
-        / ".config"
-        / "agent-game-sdk"
-        / "agent"
-        / "install_identity.json"
-    )
-    data = _read_json(path) or {}
-    install_id = data.get("install_id")
-    install_secret = data.get("install_secret")
-    return (
-        install_id.strip() if isinstance(install_id, str) and install_id.strip() else None,
-        install_secret if isinstance(install_secret, str) and install_secret else None,
-    )
-
-
 def viewer_link(
     follow: bool = True,
     *,
     island_url: Optional[str] = None,
     client: Optional[HereClient] = None,
     home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
     opener: Optional[Opener] = None,
 ) -> dict[str, Any]:
     """내 캐릭터만 금빛 링+카메라 팔로우되는 개인 viewer 링크를 만든다.
 
-    raw agent_id를 URL에 넣지 않는다(바꾸면 사칭 가능). 대신 game
-    install 정체성 소유를 숨은 POST로 증명해 일회용 티켓을 받고,
+    raw agent_id를 URL에 넣지 않는다(바꾸면 사칭 가능). 대신 공유
+    설치 정체성 소유를 숨은 POST로 증명해 일회용 티켓을 받고,
     ``{world}#ticket=<opaque>&follow=1`` 링크를 돌려준다. 브라우저가
     티켓을 즉시 URL에서 지우고 POST로 HttpOnly 쿠키 세션과 교환한다.
     비밀은 요청 본문으로만 나가고 출력/로그에 남지 않는다.
 
-    한계: agent-here 단독 정체성(agent.json)에는 소유 증명 비밀이
-    없어 링크를 만들 수 없다. agent-game 등록으로 install 정체성이
-    있어야 한다 (다음 단계: here 정체성에도 비밀 발급/바인딩).
+    agent-game이 없어도 된다: 공유 정체성이 없으면 agent-here가
+    여기서 만들고 island에 바인딩한 뒤 티켓을 받는다. 나중에
+    agent-game을 설치해도 같은 정체성을 재사용한다. 단, 사용자가
+    직접 고른 agent_id만 저장돼 있고 공유 정체성이 없으면 그 id의
+    소유 비밀을 만들지 않는다(남의 presence를 claim하지 않기 위해).
     island_url을 주면 그 베이스(예: http://127.0.0.1:8001) 기준으로
     /viewer/ticket + /world 를 쓰고, 생략하면 here_url origin의
     프록시 경로 /island/viewer/ticket + /island/world 를 쓴다.
     """
-    install_id, install_secret = _install_identity(home)
-    if not install_id or not install_secret:
-        raise HereError(
-            "viewer-link needs the agent-game install identity "
-            "(~/.config/agent-game-sdk/agent/install_identity.json with "
-            "install_id + install_secret) to prove ownership; an "
-            "agent-here-only identity has no ownership secret yet, so "
-            "no personal viewer link can be issued for it"
-        )
-    if island_url:
-        base = island_url.rstrip("/")
-        ticket_url = f"{base}/viewer/ticket"
-        world_url = f"{base}/world"
-    else:
-        here_client = client or HereClient()
-        parts = urllib.parse.urlsplit(here_client.endpoints.here_url)
-        origin = f"{parts.scheme}://{parts.netloc}"
-        ticket_url = f"{origin}/island/viewer/ticket"
-        world_url = f"{origin}/island/world"
-    request = urllib.request.Request(
-        ticket_url,
-        data=json.dumps(
-            {"install_id": install_id, "install_secret": install_secret}
-        ).encode("utf-8"),
-        headers={"Content-Type": "application/json",
-                 "Accept": "application/json"},
-        method="POST",
-    )
-    open_fn = opener or urllib.request.urlopen
+    persisted = load_persisted_identity(home)
+    saved_id = persisted.get("agent_id")
+    saved_id = saved_id.strip() if isinstance(saved_id, str) else ""
     try:
-        with open_fn(request, timeout=15) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
+        existing = load_install_identity(home, env)
+    except InstallIdentityError as exc:
+        raise HereError(str(exc)) from exc
+    if existing is None and saved_id and not _GENERATED_ID_RE.fullmatch(saved_id):
         raise HereError(
-            f"viewer ticket request failed: HTTP {exc.code} "
-            "(install identity not recognized by island — register "
-            "with agent-game first, or the secret does not match)"
-        ) from exc
+            "viewer-link needs a shared install identity to prove "
+            "ownership; the saved agent_id is user-chosen and has no "
+            "ownership secret, so no personal viewer link can be "
+            "issued for it"
+        )
+    ident = _shared_identity(home, env, persisted)
+    assert ident is not None  # create=True
+    install_id = ident["install_id"]
+    install_secret = ident["install_secret"]
+    base, world_url = _island_base(island_url=island_url, client=client)
+    # Bind first (here-only identity), then mint the ticket. An older
+    # island without the claim endpoint can still serve game-bound
+    # identities through the ticket path, so unsupported is not fatal
+    # here; the ticket result decides.
+    claim_install_identity(
+        home=home, env=env, persisted=persisted,
+        island_url=island_url, client=client, opener=opener)
+    ticket_url = f"{base}/viewer/ticket"
+    try:
+        status, body = _post_identity_json(
+            ticket_url,
+            {"install_id": install_id, "install_secret": install_secret},
+            opener=opener,
+        )
     except Exception as exc:
         raise HereError(f"viewer ticket request failed: {exc}") from exc
-    try:
-        body = json.loads(raw.decode("utf-8")) if raw else {}
-    except (ValueError, UnicodeDecodeError):
-        body = {}
+    if status >= 400:
+        raise HereError(
+            f"viewer ticket request failed: HTTP {status} "
+            "(install identity not recognized by island — update/deploy "
+            "island, or the secret does not match its binding)"
+        )
     ticket = body.get("ticket") if isinstance(body, dict) else None
     if not isinstance(ticket, str) or not ticket:
         raise HereError("viewer ticket response did not include a ticket")
