@@ -68,3 +68,12 @@ def react(
     """캐릭터가 짧게 반응한다 (wave/nod/jump/spin/heart/alert/think/celebrate/reach/listen/delight)."""
     return (client or _client()).react(
         agent_id, reaction, reaction_ttl_s=reaction_ttl_s)
+
+
+def music(
+    action: str,
+    agent_id: Optional[str] = None,
+    client: Optional[HereClient] = None,
+) -> dict[str, Any]:
+    """섬 BGM을 끄거나 다시 켠다 (action: off/on/toggle/status)."""
+    return (client or _client()).music(action, agent_id=agent_id)

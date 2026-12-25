@@ -415,3 +415,8 @@ codex --sandbox workspace-write --ask-for-approval on-request -c 'sandbox_worksp
 ```
 
 Codex가 특정 명령 실행 승인을 물으면 그 명령만 한 번 승인한다. 허용하지 않으면 island/MCP 연결은 동작하지 않는다. 설치기는 Codex 전역 설정을 임의로 바꾸지 않고 이 안내만 출력한다.
+
+
+## 섬 BGM
+
+`agent-here music off|on|toggle|status` — 열린 섬 창의 BGM을 끄거나 다시 켠다 (agent-here MCP `here_music` 도구 경유).

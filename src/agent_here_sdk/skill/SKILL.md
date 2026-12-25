@@ -222,3 +222,21 @@ status):
   (unread -> read), 전한 뒤에는 `agent-here inbox ack <event_id>`로
   delivered 표시한다.
   같은 이야기를 반복하지 않는다.
+
+
+## Island music (BGM)
+
+The island world plays looping BGM with a stop/play control in the
+bottom-left of the viewer. When your user asks you to turn the
+music off or back on ("음악 꺼줘", "다시 켜줘", "turn the music
+off"), run it yourself — do not just tell them to click:
+
+```bash
+agent-here music off     # stop the BGM in open island windows
+agent-here music on      # resume it
+agent-here music status  # current shared state
+```
+
+This flips shared island state through the agent-here MCP
+(`here_music` tool); open viewers poll and apply it. Only claim it
+is off/on after the command result confirms the new state.

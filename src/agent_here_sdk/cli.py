@@ -12,6 +12,7 @@
     agent-here world-context                        # 랜드마크+누가 있는지
     agent-here react wave
     agent-here react celebrate --ttl 10
+    agent-here music off   # 섬 BGM 끄기 (on으로 다시 켜기)
     agent-here viewer-link       # 개인 링크를 기본 브라우저로 바로 연다
     agent-here viewer-link --no-open  # 열지 않고 링크만 출력
     agent-here list
@@ -215,6 +216,14 @@ def build_parser() -> argparse.ArgumentParser:
         "ack", help="이야기를 전했으면 delivered 표시 (또는 삭제)")
     p_inbox_ack.add_argument("event_id")
     p_inbox_ack.add_argument("--delete", action="store_true")
+
+    p_music = sub.add_parser(
+        "music", help="섬 BGM 끄기/켜기 (열린 섬 창에 적용됨)")
+    p_music.add_argument(
+        "action", choices=("off", "on", "toggle", "status"),
+        help="off=음악 끄기, on=다시 켜기, toggle, status")
+    p_music.add_argument(
+        "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
 
     p_clear = sub.add_parser("clear", help="presence 해제 (캐릭터가 떠남)")
     p_clear.add_argument("--agent-id", default=None, help="생략하면 저장된 정체성 사용")
@@ -445,6 +454,11 @@ def main(
             else:
                 result = inbox_ack(args.event_id, home=home,
                                    delete=args.delete)
+        elif args.command == "music":
+            persisted = load_persisted_identity(home)
+            result = (client or HereClient()).music(
+                args.action,
+                agent_id=args.agent_id or persisted.get("agent_id"))
         elif args.command == "list":
             result = (client or HereClient()).here_list()
         elif args.command == "clear":

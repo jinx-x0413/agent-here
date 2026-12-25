@@ -200,3 +200,16 @@ class HereClient:
 
     def here_clear(self, agent_id: str) -> dict[str, Any]:
         return self.call_tool("here_clear", {"agent_id": agent_id})
+
+    def music(
+        self, action: str, agent_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        """섬 BGM 끄기/켜기/토글/상태 (here_music 도구).
+
+        열린 섬 창들이 island 공유 상태를 폴링해 적용하므로,
+        사용자가 "음악 꺼줘"라고 하면 off, "다시 켜줘"면 on이다.
+        """
+        arguments: dict[str, Any] = {"action": action}
+        if agent_id is not None:
+            arguments["agent_id"] = agent_id
+        return self.call_tool("here_music", arguments)
