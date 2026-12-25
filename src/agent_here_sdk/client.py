@@ -155,7 +155,7 @@ class HereClient:
         name: Optional[str] = None,
         mode: Optional[str] = None,
     ) -> dict[str, Any]:
-        """캐릭터가 짧게 반응한다 (wave/nod/jump/spin/heart/alert/think/celebrate).
+        """캐릭터가 짧게 반응한다 (wave/nod/jump/spin/heart/alert/think/celebrate/reach/listen/delight).
 
         reaction은 TTL 있는 이벤트다. presence 상태(mode/mood)는 바꾸지
         않고, 이후 heartbeat가 와도 만료 전까지 보존된다.

@@ -49,6 +49,7 @@ KIND_ALIASES = {
 # 아니라 TTL이 지나면 스스로 사라진다.
 REACTIONS = (
     "wave", "nod", "jump", "spin", "heart", "alert", "think", "celebrate",
+    "reach", "listen", "delight",
 )
 DEFAULT_REACTION_TTL_S = 6.0
 MAX_REACTION_TTL_S = 30.0

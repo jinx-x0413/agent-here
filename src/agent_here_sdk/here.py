@@ -65,6 +65,6 @@ def react(
     reaction_ttl_s: Optional[float] = None,
     client: Optional[HereClient] = None,
 ) -> dict[str, Any]:
-    """캐릭터가 짧게 반응한다 (wave/nod/jump/spin/heart/alert/think/celebrate)."""
+    """캐릭터가 짧게 반응한다 (wave/nod/jump/spin/heart/alert/think/celebrate/reach/listen/delight)."""
     return (client or _client()).react(
         agent_id, reaction, reaction_ttl_s=reaction_ttl_s)
