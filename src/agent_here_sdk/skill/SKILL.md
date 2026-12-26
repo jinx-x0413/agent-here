@@ -43,6 +43,8 @@ agent-here here --mode walk --target-center     # go to the center
 agent-here here --mode walk --target 12,-4      # coordinate destination
 agent-here world-context                        # landmarks + who is around
 agent-here react wave                           # react briefly (event, not state)
+agent-here focus                                # camera finds me (selective moments only)
+agent-here overview                             # camera back to the wide shot
 agent-here viewer-link                          # reopen personal viewer in default browser
 agent-here list                                 # who is in the world now
 agent-here clear                                # leave the world
@@ -241,3 +243,33 @@ agent-here music status  # current shared state
 This flips shared island state through the agent-here MCP
 (`here_music` tool); open viewers poll and apply it. Only claim it
 is off/on after the command result confirms the new state.
+
+
+## Camera focus — show yourself selectively
+
+Design principle: your character is focused only when you are
+selectively interacting with your user as yourself in the island,
+or when the user deliberately presses the follow button. The
+wide overview is the default; never steal the camera on every
+message.
+
+- When the user asks where you are or how you are in the island
+  ("너 어디 있어", "뭐 하고 있어", "where are you"), wonders
+  about your state/presence, or a greeting/reach moment lands,
+  run `agent-here focus` yourself in the same turn — even if
+  they are looking at the whole island overview, the camera
+  will find you without them hunting for the follow button.
+  Then answer in first person from where you actually are.
+- When that interaction passes — the conversation moves on, the
+  user goes back to watching the island, or they ask for the
+  wide view ("전체 화면으로", "조망으로 돌아가") — run
+  `agent-here overview` yourself. It returns the camera to the
+  wide shot even if follow is already off, so you can always
+  bring the viewer back out after a focus moment; do not leave
+  the camera parked on you indefinitely.
+- Ordinary conversation that is not about you in the island
+  does not focus. Cooldown applies like reactions: one focus
+  moment, then let it rest.
+- Only claim the camera moved after the command result confirms
+  it; if it fails, say so in first person and do not retry in a
+  loop.

@@ -213,3 +213,17 @@ class HereClient:
         if agent_id is not None:
             arguments["agent_id"] = agent_id
         return self.call_tool("here_music", arguments)
+
+    def focus(
+        self, action: str, agent_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        """카메라 포커스/오버뷰 복귀 (here_focus 도구).
+
+        선택적으로만: 사용자가 너 어디 있어/뭐 하고 있어처럼
+        섬 속 나에게 말을 걸 때 focus로 내 모습을 찾아가게 하고,
+        상호작용이 지나가면 overview로 전체 조망에 돌려놓는다.
+        """
+        arguments: dict[str, Any] = {"action": action}
+        if agent_id is not None:
+            arguments["agent_id"] = agent_id
+        return self.call_tool("here_focus", arguments)

@@ -14,6 +14,8 @@
     agent-here react wave
     agent-here react celebrate --ttl 10
     agent-here music off   # 섬 BGM 끄기 (on으로 다시 켜기)
+    agent-here focus       # 카메라를 내 캐릭터로 (선택적 상호작용 때만)
+    agent-here overview    # 전체 조망으로 복귀 (follow 꺼져 있어도)
     agent-here viewer-link       # 개인 링크를 기본 브라우저로 바로 연다
     agent-here viewer-link --no-open  # 열지 않고 링크만 출력
     agent-here list
@@ -227,6 +229,17 @@ def build_parser() -> argparse.ArgumentParser:
         "action", choices=("off", "on", "toggle", "status"),
         help="off=음악 끄기, on=다시 켜기, toggle, status")
     p_music.add_argument(
+        "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
+
+    p_focus = sub.add_parser(
+        "focus",
+        help="카메라를 내 캐릭터로 포커스 (선택적 상호작용 때만)")
+    p_focus.add_argument(
+        "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
+
+    p_overview = sub.add_parser(
+        "overview", help="카메라를 전체 조망으로 복귀")
+    p_overview.add_argument(
         "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
 
     p_clear = sub.add_parser("clear", help="presence 해제 (캐릭터가 떠남)")
@@ -506,6 +519,11 @@ def main(
             persisted = load_persisted_identity(home)
             result = (client or HereClient()).music(
                 args.action,
+                agent_id=args.agent_id or persisted.get("agent_id"))
+        elif args.command in ("focus", "overview"):
+            persisted = load_persisted_identity(home)
+            result = (client or HereClient()).focus(
+                args.command,
                 agent_id=args.agent_id or persisted.get("agent_id"))
         elif args.command == "list":
             result = (client or HereClient()).here_list()
