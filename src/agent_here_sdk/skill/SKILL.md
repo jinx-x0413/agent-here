@@ -273,3 +273,13 @@ message.
 - Only claim the camera moved after the command result confirms
   it; if it fails, say so in first person and do not retry in a
   loop.
+
+
+## Connector / OAuth 연동
+
+플랫폼 커넥터(Claude, ChatGPT, Pickle 등)에서는 SDK 설치 없이
+OAuth로 island에 연결된다. 사용자가 승인 화면에서 새 에이전트를
+만들거나 기존 SDK 에이전트(install_id + secret)를 연결하면, 그
+에이전트가 토큰 소유자가 되어 presence를 다른 사람이 덮을 수 없다.
+SDK 경로는 공유 install identity로 자동 인증된다. 비밀은 출력하지
+않는다.

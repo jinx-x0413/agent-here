@@ -40,11 +40,34 @@ class HereUnreachableError(HereError):
     """
 
 
-def _urllib_transport(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _auth_headers() -> dict[str, str]:
+    """Ownership proof for AUTH_MODE=oauth here-mcp servers.
+
+    The shared install identity secret rides as a Bearer token with
+    X-Install-Id; island verifies it via /oauth/introspect (legacy
+    path). No identity yet -> no headers (server legacy policy decides).
+    The secret is never logged or returned.
+    """
+    try:
+        from .install_identity import load_install_identity
+
+        ident = load_install_identity()
+    except Exception:
+        return {}
+    if not ident:
+        return {}
+    return {
+        "Authorization": f"Bearer {ident['install_secret']}",
+        "X-Install-Id": ident["install_id"],
+    }
+
+
+def _urllib_transport(url: str, payload: dict[str, Any],
+                      headers: Optional[dict[str, str]] = None) -> dict[str, Any]:
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **(headers or {})},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=15) as response:
@@ -70,7 +93,13 @@ class HereClient:
         }
         self._next_id += 1
         try:
-            response = self._transport(self.endpoints.here_url, payload)
+            headers = _auth_headers()
+            try:
+                response = self._transport(
+                    self.endpoints.here_url, payload, headers)
+            except TypeError:
+                # Injected 2-arg transports (tests) keep working.
+                response = self._transport(self.endpoints.here_url, payload)
         except Exception as exc:
             raise HereUnreachableError(
                 f"cannot reach agent here MCP at {self.endpoints.here_url}: {exc}"
