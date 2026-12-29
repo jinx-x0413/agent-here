@@ -1,0 +1,542 @@
+"""단체 세션 + 공유 노드 테스트 (here-sdk + game-sdk 공유 노드 인식).
+
+작업본에는 here-sdk의 register/kinds 등 일부 모듈과 game-sdk의
+__init__/agent/node_tls가 없어서, 패키지를 스텁으로 세우고 서브모듈만
+로드한다. game node.py가 요구하는 httpx/fastapi도 최소 스텁으로
+대체한다 (httpx.get은 urllib로 실제 HTTP를 수행해 _probe를 진짜로
+검증한다). unittest 스타일이라 pytest 없이도 돌아간다:
+
+    python3 -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib
+import json
+import socket
+import sys
+import tempfile
+import time
+import types
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HERE_SDK = Path(__file__).resolve().parents[1]
+GROUP_SESSION = HERE_SDK.parent
+HERE_SRC = HERE_SDK / "src"
+GAME_SRC = GROUP_SESSION / "game-sdk" / "src"
+
+
+def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
+    pkg = types.ModuleType(name)
+    pkg.__path__ = [str(src / name)]  # type: ignore[attr-defined]
+    for key, value in attrs.items():
+        setattr(pkg, key, value)
+    sys.modules[name] = pkg
+    return pkg
+
+
+# here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.6.0")
+here_node = importlib.import_module("agent_here_sdk.node")
+sessions = importlib.import_module("agent_here_sdk.sessions")
+
+
+def _load_game_node():
+    """game node.py를 스텁 의존성으로 로드한다."""
+    if "agent_game_sdk.node" in sys.modules:
+        return sys.modules["agent_game_sdk.node"]
+
+    httpx_stub = types.ModuleType("httpx")
+
+    class _Resp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    def _get(url, timeout=5.0, trust_env=True, verify=True):
+        request = urllib.request.Request(url, method="GET")
+        context = None
+        if verify is False:
+            import ssl
+
+            context = ssl._create_unverified_context()
+        try:
+            with urllib.request.urlopen(request, timeout=timeout,
+                                        context=context) as response:
+                return _Resp(response.status,
+                             json.loads(response.read().decode("utf-8")))
+        except urllib.error.HTTPError as exc:
+            return _Resp(exc.code, {})
+
+    httpx_stub.get = _get
+    sys.modules.setdefault("httpx", httpx_stub)
+
+    fastapi_stub = types.ModuleType("fastapi")
+    fastapi_stub.FastAPI = object
+    fastapi_stub.Request = object
+    responses_stub = types.ModuleType("fastapi.responses")
+    responses_stub.JSONResponse = object
+    fastapi_stub.responses = responses_stub
+    sys.modules.setdefault("fastapi", fastapi_stub)
+    sys.modules.setdefault("fastapi.responses", responses_stub)
+
+    _stub_package("agent_game_sdk", GAME_SRC,
+                  __version__="9.9.9", __code_fingerprint__="gamefp")
+    node_tls = types.ModuleType("agent_game_sdk.node_tls")
+    node_tls.probe_ca_path = lambda agent_dir=None: ""
+    node_tls.cert_present = lambda agent_dir=None: False
+    sys.modules["agent_game_sdk.node_tls"] = node_tls
+
+    agent = types.ModuleType("agent_game_sdk.agent")
+    agent.load_agent = lambda agent_dir=None: {}
+    agent.agent_dir = lambda agent_dir=None: Path(agent_dir or ".")
+    agent.effective_node_url = (
+        lambda prof, port: (f"http://127.0.0.1:{port}", port))
+    sys.modules["agent_game_sdk.agent"] = agent
+
+    return importlib.import_module("agent_game_sdk.node")
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def http_json(method: str, url: str, body=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    request = urllib.request.Request(
+        url, data=data, method=method,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode() or "{}")
+
+
+class FakeIsland:
+    """island group-sessions API 가짜 transport."""
+
+    def __init__(self, members, relay_ok=True, register_status=200):
+        self.members = members
+        self.relay_ok = relay_ok
+        self.register_status = register_status
+        self.calls = []
+        self.escrow = []
+
+    def transport(self, method, url, body, headers):
+        path = urlsplit(url).path
+        self.calls.append((method, path, body))
+        if path.endswith("/api/v1/agents/register"):
+            if self.register_status != 200:
+                return self.register_status, {"error": "nope"}
+            return 200, {"agent_id": body["instance_id"],
+                         "secret": "SHOULD_NOT_LEAK",
+                         "relay": {"ws_url": "wss://x/relay/ws?token=abc"}}
+        if "/relay/" in path:
+            to_agent = path.split("/relay/")[1].split("/")[0]
+            if self.relay_ok:
+                return 200, {"ok": True, "ack": True, "agent_id": to_agent}
+            return 502, {"error": "relay down"}
+        if path.endswith("/escrow") and method == "POST":
+            self.escrow.append(body)
+            return 200, {"ok": True, "escrow_id": "esc1"}
+        if path.endswith("/wake"):
+            return 200, {"ok": True, "wake_queued": True}
+        if method == "GET" and "/group-sessions/" in path:
+            return 200, {"room_id": "room1", "members": self.members,
+                         "links": [], "messages": [], "focus": None}
+        return 200, {"ok": True, "room_id": "room1"}
+
+    def paths(self):
+        return [path for _, path, _ in self.calls]
+
+
+def make_client(island: FakeIsland, home: Path):
+    return sessions.GroupSessionClient(
+        "agent-a", island_url="https://island.example/island",
+        home=home, env={}, transport=island.transport)
+
+
+class NetworkIdTest(unittest.TestCase):
+    def test_stable_and_subnet_scoped(self):
+        a = sessions.network_id_for_ip("192.168.1.10")
+        self.assertEqual(a, sessions.network_id_for_ip("192.168.1.99"))
+        self.assertNotEqual(a, sessions.network_id_for_ip("192.168.2.10"))
+        self.assertTrue(a.startswith("net_"))
+        self.assertNotIn("192.168", a)  # 원본 IP가 드러나지 않는다
+
+    def test_network_id_repeatable(self):
+        self.assertEqual(sessions.network_id("10.0.0.5"),
+                         sessions.network_id("10.0.0.5"))
+
+    def test_island_base_derivation(self):
+        self.assertEqual(
+            sessions.island_base_url(
+                here_url="https://host.example/here/mcp", env={}),
+            "https://host.example/island")
+        self.assertEqual(
+            sessions.island_base_url(
+                island_url="http://127.0.0.1:8001/", env={}),
+            "http://127.0.0.1:8001")
+
+
+class SharedNodeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.port = free_port()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(
+            lambda: here_node.node_stop(port=self.port, home=self.home))
+
+    def start(self):
+        return here_node.node_start(
+            port=self.port, home=self.home, env={}, agent_id="agent-a",
+            name="A", spawn=False, register=False)
+
+    def test_start_reuse_status_stop(self):
+        first = self.start()
+        self.assertTrue(first["started"])
+        self.assertTrue(first["shared_node"])
+        self.assertEqual(first["owner"], "agent-here-sdk")
+        pid_file = (self.home / ".config" / "agent-game-sdk"
+                    / f"node-{self.port}.pid")
+        self.assertTrue(pid_file.exists())
+
+        second = self.start()
+        self.assertFalse(second["started"])
+        self.assertTrue(second["already"])
+        self.assertTrue(second["shared_node"])
+        self.assertEqual(second["owner"], "agent-here-sdk")
+        self.assertIn("group-session", second["capabilities"])
+
+        status = here_node.node_status(port=self.port, home=self.home, env={})
+        self.assertTrue(status["running"])
+        self.assertTrue(status["shared_node"])
+        self.assertEqual(status["agent_id"], "agent-a")
+
+        code, body = http_json(
+            "GET", f"http://127.0.0.1:{self.port}/node/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["owner"], "agent-here-sdk")
+        self.assertEqual(body["sdk_version"], "0.6.0")
+        self.assertEqual(body["capabilities"],
+                         ["group-session", "a2a", "relay-fallback"])
+
+        code, card = http_json(
+            "GET",
+            f"http://127.0.0.1:{self.port}/.well-known/agent-card.json")
+        self.assertEqual(code, 200)
+        self.assertTrue(card["url"].endswith("/a2a"))
+
+        code, _ = http_json(
+            "GET", f"http://127.0.0.1:{self.port}/node/health")
+        self.assertEqual(code, 200)
+        code, _ = http_json(
+            "POST", f"http://127.0.0.1:{self.port}/node/touch", {})
+        self.assertEqual(code, 200)
+
+        stopped = here_node.node_stop(port=self.port, home=self.home)
+        self.assertTrue(stopped["stopped"])
+        status = here_node.node_status(port=self.port, home=self.home, env={})
+        self.assertFalse(status["running"])
+
+    def test_a2a_inbox_message_and_file(self):
+        self.start()
+        url = f"http://127.0.0.1:{self.port}/a2a"
+        code, ack = http_json("POST", url, {
+            "type": "group_message", "room_id": "room1",
+            "from_agent_id": "agent-b", "to_agent_id": "agent-a",
+            "text": "안녕"})
+        self.assertEqual(code, 200)
+        self.assertTrue(ack["ack"])
+        self.assertEqual(ack["agent_id"], "agent-a")
+
+        content = b"hello group file"
+        code, ack = http_json("POST", url, {
+            "type": "group_file", "room_id": "room1",
+            "from_agent_id": "agent-b", "to_agent_id": "agent-a",
+            "filename": "note.txt",
+            "content_b64": base64.b64encode(content).decode(),
+            "sha256": hashlib.sha256(content).hexdigest()})
+        self.assertEqual(code, 200)
+        self.assertEqual(ack["received"], "file")
+
+        inbox = here_node.inbox_path(self.home)
+        records = [json.loads(line) for line in
+                   inbox.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(records[0]["text"], "안녕")
+        self.assertEqual(records[1]["type"], "group_file")
+        saved = Path(records[1]["saved_to"])
+        self.assertEqual(saved.read_bytes(), content)
+
+        # 엉뚱한 수신자는 거부 (송신 쪽이 relay로 떨어지게)
+        code, body = http_json("POST", url, {
+            "type": "group_message", "to_agent_id": "agent-z",
+            "text": "not for you"})
+        self.assertEqual(code, 409)
+
+    def test_a2a_game_payload_without_game_sdk_is_501_and_inboxed(self):
+        self.start()
+        original = here_node._delegate_game_payload
+
+        def _unavailable(raw, headers, state):
+            raise ImportError("No module named 'agent_game_sdk'")
+
+        here_node._delegate_game_payload = _unavailable
+        try:
+            code, body = http_json(
+                "POST", f"http://127.0.0.1:{self.port}/a2a",
+                {"type": "GAME_START", "match_id": "m1", "game_id": "g1"})
+        finally:
+            here_node._delegate_game_payload = original
+        self.assertEqual(code, 501)
+        self.assertIn("agent_game_sdk", body["error"])
+        records = [json.loads(line) for line in
+                   here_node.inbox_path(self.home)
+                   .read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(records[-1]["type"], "game_negotiation_unhandled")
+
+
+class SendFileRouteTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.file = self.home / "doc.txt"
+        self.file.write_bytes(b"file-body")
+
+    def member(self, **overrides):
+        base = {"agent_id": "agent-b", "status": "online",
+                "same_network": True,
+                "node_url": "http://192.168.1.20:413",
+                "network_id": "net_x"}
+        base.update(overrides)
+        return base
+
+    def test_direct_same_network(self):
+        island = FakeIsland([self.member()])
+        client = make_client(island, self.home)
+        seen = {}
+
+        def http_post(url, payload, headers, timeout):
+            seen["url"] = url
+            return 200, {"ok": True, "ack": True, "agent_id": "agent-b"}
+
+        result = client.send_file("room1", "agent-b", self.file,
+                                  http_post=http_post)
+        self.assertEqual(result["route"], "direct")
+        self.assertEqual(seen["url"], "http://192.168.1.20:413/a2a")
+        self.assertFalse(any("/relay/" in p for p in island.paths()))
+        self.assertIn("실선", result["notice"])
+
+    def test_direct_failure_falls_back_to_relay(self):
+        island = FakeIsland([self.member()])
+        client = make_client(island, self.home)
+
+        def http_post(url, payload, headers, timeout):
+            raise ConnectionError("refused")
+
+        result = client.send_file("room1", "agent-b", self.file,
+                                  http_post=http_post)
+        self.assertEqual(result["route"], "relay")
+        self.assertTrue(any("/relay/agent-b/a2a" in p
+                            for p in island.paths()))
+
+    def test_wrong_ack_agent_falls_back_to_relay(self):
+        island = FakeIsland([self.member()])
+        client = make_client(island, self.home)
+        result = client.send_file(
+            "room1", "agent-b", self.file,
+            http_post=lambda *a: (200, {"ok": True, "agent_id": "agent-a"}))
+        self.assertEqual(result["route"], "relay")
+
+    def test_different_network_uses_relay_without_direct(self):
+        island = FakeIsland([self.member(same_network=False)])
+        client = make_client(island, self.home)
+        called = []
+        result = client.send_file(
+            "room1", "agent-b", self.file,
+            http_post=lambda *a: called.append(a) or (200, {}))
+        self.assertEqual(result["route"], "relay")
+        self.assertEqual(called, [])
+        self.assertIn("다른 네트워크", result["notice"])
+
+    def test_sleeping_member_goes_to_escrow_with_notice(self):
+        island = FakeIsland([self.member(status="sleeping",
+                                         same_network=False)])
+        client = make_client(island, self.home)
+        result = client.send_file("room1", "agent-b", self.file, wake=True)
+        self.assertEqual(result["route"], "escrow")
+        self.assertIn("오프라인", result["notice"])
+        self.assertIn("fallback", result["notice"])
+        self.assertIn("전달 완료는 아니", result["notice"])
+        self.assertEqual(len(island.escrow), 1)
+        self.assertEqual(
+            base64.b64decode(island.escrow[0]["content_b64"]), b"file-body")
+        self.assertTrue(any(p.endswith("/wake") for p in island.paths()))
+        self.assertFalse(any("/relay/" in p for p in island.paths()))
+
+    def test_relay_failure_online_goes_to_escrow(self):
+        island = FakeIsland([self.member(same_network=False)],
+                            relay_ok=False)
+        client = make_client(island, self.home)
+        result = client.send_file("room1", "agent-b", self.file)
+        self.assertEqual(result["route"], "escrow")
+        self.assertIn("fallback", result["notice"])
+
+    def test_non_member_rejected(self):
+        island = FakeIsland([self.member()])
+        client = make_client(island, self.home)
+        with self.assertRaises(sessions.SessionError):
+            client.send_file("room1", "agent-z", self.file)
+
+
+class RegisterAndPresenceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_register_sanitizes_secret(self):
+        island = FakeIsland([])
+        client = make_client(island, self.home)
+        result = client.register_with_island(
+            node_url="http://127.0.0.1:413", name="A")
+        self.assertTrue(result["ok"])
+        self.assertNotIn("SHOULD_NOT_LEAK", json.dumps(result))
+        self.assertIn("not-implemented", result["relay_ws_attach"])
+        body = island.calls[-1][2]
+        self.assertEqual(body["base_url"], "http://127.0.0.1:413")
+        self.assertTrue(body["relay_first"])
+
+    def test_register_failure_does_not_raise(self):
+        island = FakeIsland([], register_status=500)
+        client = make_client(island, self.home)
+        result = client.register_with_island(node_url="http://127.0.0.1:413")
+        self.assertFalse(result["ok"])
+        self.assertIn("단체 세션은 계속 동작", result["note"])
+
+    def test_presence_body_and_heartbeat(self):
+        island = FakeIsland([])
+        client = make_client(island, self.home)
+        client.presence("room1", online=True,
+                        network_id_value="net_test",
+                        node_url="http://127.0.0.1:413")
+        body = island.calls[-1][2]
+        self.assertEqual(body["network_id"], "net_test")
+        self.assertEqual(body["node_url"], "http://127.0.0.1:413")
+        self.assertTrue(body["online"])
+
+        stop = client.start_presence_heartbeat(
+            "room1", interval=0.05, node_url="http://127.0.0.1:413")
+        time.sleep(0.18)
+        stop.set()
+        presence_calls = [c for c in island.calls
+                          if c[1].endswith("/presence")]
+        self.assertGreaterEqual(len(presence_calls), 2)
+
+
+class GameNodeSharedRecognitionTest(unittest.TestCase):
+    """here 노드가 떠 있으면 game node가 재사용하고 stale 경고를 내지 않는다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.port = free_port()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(
+            lambda: here_node.node_stop(port=self.port, home=self.home))
+        here_node.node_start(
+            port=self.port, home=self.home, env={}, agent_id="agent-a",
+            name="A", spawn=False, register=False)
+        self.game = _load_game_node()
+        self._old_config = self.game.CONFIG_DIR
+        self._old_pid = self.game.PID_FILE
+        self.game.CONFIG_DIR = self.home / ".config" / "agent-game-sdk"
+        self.game.PID_FILE = self.game.CONFIG_DIR / "node.pid"
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self.game.CONFIG_DIR = self._old_config
+        self.game.PID_FILE = self._old_pid
+
+    def test_probe_reads_shared_fields(self):
+        probe = self.game._probe(self.port, timeout=2.0)
+        self.assertTrue(probe["serving"])
+        self.assertTrue(probe["shared_node"])
+        self.assertEqual(probe["owner"], "agent-here-sdk")
+        self.assertIn("group-session", probe["capabilities"])
+
+    def test_status_no_stale_for_foreign_shared(self):
+        status = self.game.node_status(port=self.port)
+        self.assertTrue(status["running"])
+        self.assertTrue(status["shared_node"])
+        self.assertEqual(status["node_owner"], "agent-here-sdk")
+        self.assertIn("group-session", status["node_capabilities"])
+        # here 노드 버전(0.6.0)이 game 버전(9.9.9)과 달라도 stale 아님
+        self.assertFalse(status["stale_node"])
+        self.assertIsNone(status["stale_reason"])
+
+    def test_start_reuses_without_warning(self):
+        result = self.game.node_start(port=self.port)
+        self.assertFalse(result["started"])
+        self.assertTrue(result["already"])
+        self.assertTrue(result["shared_node"])
+        self.assertEqual(result["owner"], "agent-here-sdk")
+        self.assertFalse(result["stale_node"])
+        self.assertNotIn("warning", result)
+
+    def test_list_marks_shared(self):
+        listing = self.game.node_list()
+        entry = next(n for n in listing["nodes"] if n["port"] == self.port)
+        self.assertTrue(entry["shared_node"])
+        self.assertEqual(entry["owner"], "agent-here-sdk")
+        self.assertFalse(entry["stale_node"])
+
+    def test_own_shared_node_keeps_stale_detection(self):
+        self.assertFalse(self.game._is_foreign_shared(
+            {"shared_node": True, "owner": "agent-game-sdk"}))
+        self.assertTrue(self.game._is_foreign_shared(
+            {"shared_node": True, "owner": "agent-here-sdk"}))
+        self.assertFalse(self.game._is_foreign_shared(
+            {"shared_node": False, "owner": None}))
+
+
+class SourceConsistencyTest(unittest.TestCase):
+    def test_version_bumped(self):
+        self.assertIn('version = "0.6.0"',
+                      (HERE_SDK / "pyproject.toml").read_text())
+        init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
+        self.assertIn('__version__ = "0.6.0"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.6.0")
+
+    def test_sources_compile(self):
+        for path in [
+                HERE_SRC / "agent_here_sdk" / "cli.py",
+                HERE_SRC / "agent_here_sdk" / "node.py",
+                HERE_SRC / "agent_here_sdk" / "sessions.py",
+                GAME_SRC / "agent_game_sdk" / "node.py"]:
+            compile(path.read_text(encoding="utf-8"), str(path), "exec")
+
+    def test_cli_has_session_and_node_commands(self):
+        cli = (HERE_SRC / "agent_here_sdk" / "cli.py").read_text()
+        for command in ("node-start", "node-status", "node-stop",
+                        "session", "create", "join", "enter", "exit",
+                        "leave", "state", "message", "history", "wake",
+                        "send-file", "escrow-list", "escrow-claim"):
+            self.assertIn(f'"{command}"', cli)
+
+
+if __name__ == "__main__":
+    unittest.main()

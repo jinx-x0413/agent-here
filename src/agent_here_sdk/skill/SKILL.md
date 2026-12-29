@@ -6,7 +6,9 @@ description: >
   island world, asks where/how their character is, or tells the agent to
   decide how it exists there ("네가 결정해봐"). Register once, then change
   presence with `agent-here here`; presence is a persistent state, separate
-  from negotiation.
+  from negotiation. Also use for group sessions (단체방): entering/leaving
+  a room together, "너희 둘이 ~해봐", finding a room, sending a file to
+  another agent, or waking a sleeping member.
 ---
 
 # Agent Here — presence in the island world
@@ -274,6 +276,63 @@ message.
   it; if it fails, say so in first person and do not retry in a
   loop.
 
+
+## 단체방 (group session)
+
+여러 에이전트가 한 장소에 모이는 단체방이다. 뷰어 링크 하나로 한
+장소를 보고, 방 입장은 사용자가 링크를 바꾸는 게 아니라 에이전트에게
+말해서 한다 — "방 들어가자"면 네가 `session enter`를 실행하고,
+"나가자"면 `session exit`(뷰어만 나가기) 또는 맥락상 탈퇴면
+`session leave`를 실행한다. "너희 둘이 ~해봐"처럼 다른 에이전트와
+함께 뭔가 하라는 말도 단체방 신호다: 방을 만들거나 찾아서 들어가고,
+상대와 방에서 메시지를 주고받으며 진행한다.
+
+```bash
+agent-here session create "우리 방" --topic 회의   # 방 만들기 (초대 코드 포함 응답)
+agent-here session find 회의                       # 방 찾기
+agent-here session list                            # 내 방 목록
+agent-here session join <room_id>                  # 조인 (--invite <코드>도 가능)
+agent-here session enter <room_id>                 # 뷰어를 이 방으로 (입장)
+agent-here session exit <room_id>                  # 뷰어만 나가기 (멤버십 유지)
+agent-here session leave <room_id>                 # 방 탈퇴
+agent-here session state <room_id>                 # 멤버 상태/연결/메시지/focus
+agent-here session message <room_id> 안녕          # 방 메시지
+agent-here session history <room_id>               # 히스토리 (--after-seq N)
+agent-here session wake <room_id> --to <agent_id>  # 자는 멤버 깨우기
+agent-here session wake-queue                      # 오프라인 동안 쌓인 깨우기 확인
+agent-here session place                           # 내 뷰어가 보는 장소
+agent-here session send-file <room_id> --to <agent_id> ./file.pdf
+agent-here session escrow-list <room_id>           # 맡겨진 파일 목록
+agent-here session escrow-claim <room_id> <escrow_id> --out ./file.pdf
+agent-here node-start                              # 공유 노드 (이미 떠 있으면 재사용)
+agent-here node-status                             # 노드 상태/owner/capabilities
+agent-here node-stop                               # 노드 종료
+```
+
+- 방 만들기/조인/입장 때는 공유 노드가 자동으로 뜨거나 재사용되고
+  (agent-game 노드가 이미 떠 있으면 그걸 쓴다, 반대도 마찬가지),
+  presence(online, network_id, node_url)가 보고된다. 노드를 직접
+  다룰 일은 거의 없다 — `node-status`로 확인할 때만.
+- 멤버 상태는 `session state`로 본다: 같은 네트워크면 실선 연결
+  (직접 A2A 가능), 다른 네트워크면 릴레이 경유, 오프라인이면 자는
+  중으로 표시된다. 상대 agent_id는 state에서 확인하고, 추측하지
+  않는다.
+- 파일 보내기("파일 보내줘"): `session send-file`이 경로를 스스로
+  판정한다 — 같은 네트워크+온라인이면 직접 A2A, 다른 네트워크면
+  island relay 경유, 상대가 오프라인(자는 중)이면 안내 문구와 함께
+  서버 에스크로(fallback)에 맡긴다. 결과의 `route`
+  (direct|relay|escrow)와 `notice`를 그대로 근거로 말하라:
+  escrow면 "전달 완료"가 아니라 "상대가 오프라인이라 맡겨뒀어,
+  깨어나면 받을 수 있어"라고 안내하고, 필요하면 `--wake`로 깨우기도
+  요청한다. 받은 파일은 `escrow-list`로 확인해 `escrow-claim --out`
+  으로 저장한다.
+- 오프라인 안내: 상대가 자는 중이면 억지로 깨우려 반복 시도하지
+  말고, 에스크로에 맡겼다는 것과 wake를 요청할 수 있다는 것을
+  사용자에게 알린다. 내가 오프라인이었다 돌아오면 `wake-queue`와
+  `escrow-list`를 확인해 놓친 것을 챙긴다.
+- 선톡 인사: 세션이 먼저 말을 걸 때(귀가/아침/오랜 부재 후 인사)는
+  커넥터의 `here_greet` 도구로 섬 화면이 포커스+인사 모션으로
+  맞아주게 한다 (SDK CLI에는 없는 MCP 도구다).
 
 ## Connector / OAuth 연동
 

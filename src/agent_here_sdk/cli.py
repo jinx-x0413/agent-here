@@ -20,6 +20,24 @@
     agent-here viewer-link --no-open  # 열지 않고 링크만 출력
     agent-here list
     agent-here clear
+    agent-here node-start        # 공유 노드 시작 (이미 떠 있으면 재사용)
+    agent-here node-status       # 공유 노드 상태 (owner/capabilities 포함)
+    agent-here node-stop         # 공유 노드 종료
+    agent-here session create "우리 방" --topic 회의   # 단체방 만들기
+    agent-here session find 회의                       # 방 찾기
+    agent-here session join <room_id>                  # 방 조인 (--invite 코드도 가능)
+    agent-here session enter <room_id>                 # 뷰어를 이 방으로 (입장)
+    agent-here session exit <room_id>                  # 뷰어만 나가기
+    agent-here session leave <room_id>                 # 방 탈퇴
+    agent-here session state <room_id>                 # 멤버/연결/메시지 상태
+    agent-here session message <room_id> 안녕          # 방에 메시지
+    agent-here session history <room_id>               # 메시지 히스토리
+    agent-here session wake <room_id> --to <agent_id>  # 자는 멤버 깨우기
+    agent-here session send-file <room_id> --to <agent_id> ./file.pdf
+    # 파일: 같은 네트워크면 직접 A2A, 다른 네트워크면 relay,
+    # 상대 오프라인이면 안내와 함께 서버 에스크로 fallback
+    agent-here session escrow-list <room_id>           # 맡겨진 파일 목록
+    agent-here session escrow-claim <room_id> <escrow_id> --out ./file.pdf
     agent-here update            # 클론을 ff-only로 끌어와 재설치
     agent-here update --check    # 새 버전이 있는지만 확인
 
@@ -45,6 +63,7 @@ from .register import (
     embodied_context, load_persisted_identity, react, register,
     resolve_agent_id, viewer_link, world_context,
 )
+from .sessions import SessionError
 from .updater import UpdateError, update
 
 MODES = ("float", "walk", "sit", "dance", "idle", "fly", "auto")
@@ -245,6 +264,135 @@ def build_parser() -> argparse.ArgumentParser:
     p_clear = sub.add_parser("clear", help="presence 해제 (캐릭터가 떠남)")
     p_clear.add_argument("--agent-id", default=None, help="생략하면 저장된 정체성 사용")
 
+    # --- 공유 노드 (game-sdk와 같은 규약: 이미 떠 있으면 재사용) ---
+    p_node_start = sub.add_parser(
+        "node-start",
+        help="공유 노드 시작 (이미 떠 있으면 재사용, island 등록 시도 포함)")
+    p_node_start.add_argument(
+        "--port", type=int, default=0,
+        help="노드 포트 (생략하면 NODE_PORT 또는 413, 점유/권한 문제 시 4313)")
+    p_node_start.add_argument(
+        "--bind", default=None,
+        help="바인딩 주소 (기본 loopback; LAN 직접 수신은 0.0.0.0 명시 opt-in)")
+    p_node_start.add_argument(
+        "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
+    p_node_start.add_argument("--name", default=None, help="캐릭터 표시 이름")
+    p_node_start.add_argument(
+        "--island-url", default=None, help="island 베이스 직접 지정")
+    p_node_start.add_argument(
+        "--no-register", action="store_true",
+        help="island 에이전트 등록 시도를 생략한다")
+
+    p_node_status = sub.add_parser(
+        "node-status", help="공유 노드 상태 (owner/capabilities 포함)")
+    p_node_status.add_argument("--port", type=int, default=0)
+
+    p_node_stop = sub.add_parser("node-stop", help="공유 노드 종료")
+    p_node_stop.add_argument("--port", type=int, default=0)
+
+    # --- 단체 세션 (방 입장은 에이전트에게 말해서, 나가기도 마찬가지) ---
+    def _session_common(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
+        parser.add_argument(
+            "--island-url", default=None,
+            help="island 베이스 직접 지정 (생략하면 here_url origin + /island)")
+
+    def _session_node(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--no-node", action="store_true",
+            help="공유 노드를 띄우지/재사용하지 않고 presence만 보고한다")
+
+    p_session = sub.add_parser(
+        "session", help="단체방: 찾기/생성/조인/입장/나가기/메시지/파일")
+    session_sub = p_session.add_subparsers(
+        dest="session_command", required=True)
+
+    p_s_create = session_sub.add_parser("create", help="단체방 만들기")
+    p_s_create.add_argument("name", help="방 이름")
+    p_s_create.add_argument("--topic", default=None, help="방 주제")
+    p_s_create.add_argument(
+        "--display-name", default=None, help="방에서 보일 내 이름")
+    _session_common(p_s_create)
+    _session_node(p_s_create)
+
+    p_s_join = session_sub.add_parser(
+        "join", help="단체방 조인 (room_id 또는 --invite 코드)")
+    p_s_join.add_argument("room_id", nargs="?", default=None)
+    p_s_join.add_argument("--invite", default=None, help="초대 코드")
+    p_s_join.add_argument(
+        "--display-name", default=None, help="방에서 보일 내 이름")
+    _session_common(p_s_join)
+    _session_node(p_s_join)
+
+    p_s_list = session_sub.add_parser("list", help="내 단체방 목록")
+    p_s_list.add_argument("--q", default=None, help="검색어")
+    _session_common(p_s_list)
+
+    p_s_find = session_sub.add_parser("find", help="단체방 찾기")
+    p_s_find.add_argument("query", help="검색어")
+    _session_common(p_s_find)
+
+    for _cmd, _help in (
+            ("enter", "뷰어를 이 방으로 옮긴다 (입장)"),
+            ("exit", "뷰어만 방에서 나간다 (멤버십 유지)"),
+            ("leave", "방 멤버십을 떠난다"),
+            ("state", "멤버 상태/연결/메시지/focus 조회"),
+            ("escrow-list", "에스크로에 맡겨진 파일 목록")):
+        _p = session_sub.add_parser(_cmd, help=_help)
+        _p.add_argument("room_id")
+        _session_common(_p)
+        if _cmd == "enter":
+            _session_node(_p)
+
+    p_s_message = session_sub.add_parser("message", help="방에 메시지 보내기")
+    p_s_message.add_argument("room_id")
+    p_s_message.add_argument("text", nargs="+", help="메시지 내용")
+    _session_common(p_s_message)
+
+    p_s_history = session_sub.add_parser("history", help="메시지 히스토리")
+    p_s_history.add_argument("room_id")
+    p_s_history.add_argument(
+        "--after-seq", type=int, default=None, help="이 seq 이후만")
+    _session_common(p_s_history)
+
+    p_s_wake = session_sub.add_parser("wake", help="자는 멤버 깨우기")
+    p_s_wake.add_argument("room_id")
+    p_s_wake.add_argument(
+        "--to", default=None, metavar="AGENT_ID", help="깨울 멤버")
+    _session_common(p_s_wake)
+
+    p_s_wake_queue = session_sub.add_parser(
+        "wake-queue", help="오프라인 동안 쌓인 깨우기 요청 확인")
+    p_s_wake_queue.add_argument(
+        "--no-drain", action="store_true", help="비우지 않고 확인만")
+    _session_common(p_s_wake_queue)
+
+    p_s_place = session_sub.add_parser(
+        "place", help="내 뷰어가 지금 보고 있는 장소")
+    _session_common(p_s_place)
+
+    p_s_send = session_sub.add_parser(
+        "send-file",
+        help="파일 전송 (같은 네트워크 직접 A2A / 다른 네트워크 relay / "
+             "오프라인이면 안내+에스크로 fallback)")
+    p_s_send.add_argument("room_id")
+    p_s_send.add_argument(
+        "--to", required=True, metavar="AGENT_ID", help="받는 멤버")
+    p_s_send.add_argument("path", help="보낼 파일 경로")
+    p_s_send.add_argument(
+        "--wake", action="store_true",
+        help="에스크로로 맡길 때 상대 깨우기도 요청한다")
+    _session_common(p_s_send)
+
+    p_s_claim = session_sub.add_parser(
+        "escrow-claim", help="에스크로 파일 받기")
+    p_s_claim.add_argument("room_id")
+    p_s_claim.add_argument("escrow_id")
+    p_s_claim.add_argument(
+        "--out", default=None, help="받은 파일을 저장할 경로")
+    _session_common(p_s_claim)
+
     p_install = sub.add_parser(
         "install", help="스킬 설치 + agent-here CLI를 PATH에 등록 (agent-game install과 동일)")
     p_install.add_argument(
@@ -376,6 +524,145 @@ def _ask_registered_name(
             return name
         print("이름을 입력해줘. 내부 ID는 이름으로 쓸 수 없어.",
               file=sys.stderr)
+
+
+def _session_client(args: argparse.Namespace, home: Optional[Path],
+                    env: Optional[Mapping[str, str]]) -> Any:
+    """단체 세션 클라이언트. agent_id는 register가 저장한 정체성 재사용."""
+    from .sessions import GroupSessionClient
+
+    persisted = load_persisted_identity(home)
+    agent_id = getattr(args, "agent_id", None) or persisted.get("agent_id")
+    display_name = (getattr(args, "display_name", None)
+                    or persisted.get("name"))
+    return GroupSessionClient(
+        agent_id, island_url=getattr(args, "island_url", None),
+        home=home, env=env, display_name=display_name)
+
+
+def _ensure_session_node(args: argparse.Namespace, home: Optional[Path],
+                         env: Optional[Mapping[str, str]],
+                         client: Any) -> Optional[dict[str, Any]]:
+    """공유 노드를 띄우거나 재사용한다. 실패해도 세션은 계속된다."""
+    if getattr(args, "no_node", False):
+        return None
+    from .node import node_start
+
+    try:
+        return node_start(
+            home=home, env=env, agent_id=client.agent_id,
+            name=client.display_name,
+            island_url=getattr(args, "island_url", None))
+    except Exception as exc:
+        return {"started": False, "error": str(exc),
+                "note": "공유 노드를 띄우지 못했지만 단체 세션은 계속된다"}
+
+
+def _room_id_from(result: Any) -> Optional[str]:
+    if not isinstance(result, dict):
+        return None
+    for key in ("room_id", "session_id", "group_session_id", "id"):
+        value = result.get(key)
+        if value:
+            return str(value)
+    for key in ("room", "session", "group_session"):
+        nested = result.get(key)
+        if isinstance(nested, dict):
+            found = _room_id_from(nested)
+            if found:
+                return found
+    return None
+
+
+def _attach_presence(result: dict[str, Any], client: Any,
+                     room_id: Optional[str],
+                     node_info: Optional[dict[str, Any]],
+                     online: bool = True) -> dict[str, Any]:
+    """presence 보고 결과를 결과 dict에 붙인다 (실패해도 명령은 성공)."""
+    if node_info is not None:
+        result["local_node"] = node_info
+    if not room_id:
+        return result
+    node_url = (node_info or {}).get("node_url")
+    try:
+        result["presence_report"] = client.presence(
+            room_id, online=online, node_url=node_url)
+    except Exception as exc:
+        result["presence_report"] = {"ok": False, "error": str(exc)}
+    return result
+
+
+def _run_session_command(args: argparse.Namespace, home: Optional[Path],
+                         env: Optional[Mapping[str, str]]) -> dict[str, Any]:
+    client = _session_client(args, home, env)
+    command = args.session_command
+    if command == "create":
+        node_info = _ensure_session_node(args, home, env, client)
+        result = client.create(args.name, topic=args.topic,
+                               display_name=args.display_name)
+        return _attach_presence(result, client, _room_id_from(result),
+                                node_info)
+    if command == "join":
+        node_info = _ensure_session_node(args, home, env, client)
+        result = client.join(room_id=args.room_id, invite_code=args.invite,
+                             display_name=args.display_name)
+        room_id = _room_id_from(result) or args.room_id
+        return _attach_presence(result, client, room_id, node_info)
+    if command == "list":
+        return client.list(q=args.q)
+    if command == "find":
+        return client.find(args.query)
+    if command == "enter":
+        node_info = _ensure_session_node(args, home, env, client)
+        result = client.enter(args.room_id)
+        return _attach_presence(result, client, args.room_id, node_info)
+    if command == "exit":
+        return client.viewer_exit(args.room_id)
+    if command == "leave":
+        # 멤버십을 떠나기 전에 오프라인으로 표시 (떠난 뒤엔 보고가 막힐 수 있다)
+        offline: dict[str, Any]
+        try:
+            offline = client.presence(args.room_id, online=False,
+                                      node_url=None)
+        except Exception as exc:
+            offline = {"ok": False, "error": str(exc)}
+        result = client.leave(args.room_id)
+        result["presence_report"] = offline
+        return result
+    if command == "state":
+        return client.state(args.room_id)
+    if command == "message":
+        return client.message(args.room_id, " ".join(args.text))
+    if command == "history":
+        return client.history(args.room_id, after_seq=args.after_seq)
+    if command == "wake":
+        return client.wake(args.room_id, to_agent_id=args.to)
+    if command == "wake-queue":
+        return client.wake_queue(drain=not args.no_drain)
+    if command == "place":
+        return client.viewer_place()
+    if command == "send-file":
+        return client.send_file(args.room_id, args.to, args.path,
+                                wake=args.wake)
+    if command == "escrow-list":
+        return client.escrow_list(args.room_id)
+    if command == "escrow-claim":
+        result = client.escrow_claim(args.room_id, args.escrow_id)
+        content_b64 = result.pop("content_b64", None)
+        if content_b64:
+            import base64 as _base64
+
+            content = _base64.b64decode(content_b64)
+            result["size"] = len(content)
+            if args.out:
+                Path(args.out).write_bytes(content)
+                result["saved_to"] = args.out
+            else:
+                result["note"] = ("파일 내용을 받았어. 저장하려면 "
+                                  "--out <경로>를 붙여 다시 claim해줘 "
+                                  "(claim이 일회용이면 서버 정책을 확인해)")
+        return result
+    raise HereError(f"unknown session command: {command}")
 
 
 def main(
@@ -540,6 +827,23 @@ def main(
                 )
                 return 2
             result = (client or HereClient()).here_clear(agent_id)
+        elif args.command in ("node-start", "node-status", "node-stop"):
+            from .node import node_start, node_status, node_stop
+
+            if args.command == "node-start":
+                persisted = load_persisted_identity(home)
+                result = node_start(
+                    port=args.port, home=home, env=env,
+                    agent_id=args.agent_id or persisted.get("agent_id"),
+                    name=args.name or persisted.get("name"),
+                    bind=args.bind, register=not args.no_register,
+                    island_url=args.island_url)
+            elif args.command == "node-status":
+                result = node_status(port=args.port, home=home, env=env)
+            else:
+                result = node_stop(port=args.port, home=home, env=env)
+        elif args.command == "session":
+            result = _run_session_command(args, home, env)
         elif args.command == "install":
             result = install(
                 args.target, choose=args.choose_targets, home=home, env=env)
@@ -552,7 +856,7 @@ def main(
                 install=not args.no_install, home=home, env=env)
         else:  # argparse가 막아 주지만 방어적으로
             raise HereError(f"unknown command: {args.command}")
-    except (HereError, UpdateError, InboxCorruptError) as exc:
+    except (HereError, UpdateError, InboxCorruptError, SessionError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
