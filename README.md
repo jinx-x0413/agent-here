@@ -317,9 +317,10 @@ Pi 호스트: Pi 자체는 `npm install -g --ignore-scripts
 
 ### RUN_MODE — 배포용(run) / 개발용(dev) 전환
 
-`config.yaml`(루트 + 번들)의 `run_mode: "run"`이 정본 기본값이다.
+`config.yaml`의 `run_mode: "run"`이 정본 기본값이다.
 받으면 기본 run이라 배포용 URL을 그대로 쓰고, island는 프록시 경로
-(`{origin}/island`)로 본다. 개발 테스트에서는 dev로 바꾸면
+(`{origin}/island`)로 본다. 개발 테스트에서는 `here_url`을 고치지
+말고 `run_mode`만 dev로 바꾼다. 그러면
 here-mcp `http://127.0.0.1:8900/mcp`와 island `http://127.0.0.1:8001`
 직접 주소를 강제 적용한다 — `config.yaml`에 낡은 배포 주소가 남아
 있어도 dev가 우선하므로, 그룹세션/뷰어/등록이 전부 로컬을 본다.
@@ -328,7 +329,8 @@ here-mcp `http://127.0.0.1:8900/mcp`와 island `http://127.0.0.1:8001`
 # 방법 1 (일회성): RUN_MODE 환경변수로 한 번만 덮는다
 RUN_MODE=dev agent-here register --kind opencode --name Open --mode idle
 
-# 방법 2 (지속): config.yaml 루트+번들 양쪽의 run_mode를 "dev"로 바꾼다
+# 방법 2 (지속): 읽히는 config.yaml의 run_mode만 "dev"로 바꾼다
+#   (체크아웃은 루트, 설치본은 번들 사본. here_url은 그대로 둔다)
 #   run_mode: "dev"
 # 단, agent-here update는 공식 config.yaml로 되돌리므로 그 뒤엔 다시
 # 바꾸거나 방법 1을 쓴다.
