@@ -301,6 +301,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="island 베이스 직접 지정 (생략하면 run 모드는 here_url "
                  "origin + /island, dev 모드는 127.0.0.1:8001)")
 
+    def _session_viewer(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--no-open", action="store_true",
+            help="뷰어가 닫혀 있어도 브라우저를 열지 않는다 "
+                 "(열려 있으면 같은 링크 화면이 그 자리에서 바뀐다)")
+
     def _session_node(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
             "--no-node", action="store_true",
@@ -318,6 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--display-name", default=None, help="방에서 보일 내 이름")
     _session_common(p_s_create)
     _session_node(p_s_create)
+    _session_viewer(p_s_create)
 
     p_s_join = session_sub.add_parser(
         "join", help="단체방 조인 (room_id 또는 --invite 코드)")
@@ -327,6 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--display-name", default=None, help="방에서 보일 내 이름")
     _session_common(p_s_join)
     _session_node(p_s_join)
+    _session_viewer(p_s_join)
 
     p_s_list = session_sub.add_parser("list", help="내 단체방 목록")
     p_s_list.add_argument("--q", default=None, help="검색어")
@@ -347,6 +355,8 @@ def build_parser() -> argparse.ArgumentParser:
         _session_common(_p)
         if _cmd == "enter":
             _session_node(_p)
+        if _cmd in ("enter", "exit", "leave"):
+            _session_viewer(_p)
 
     p_s_message = session_sub.add_parser("message", help="방에 메시지 보내기")
     p_s_message.add_argument("room_id")
@@ -540,7 +550,8 @@ def _session_client(args: argparse.Namespace, home: Optional[Path],
                     or persisted.get("name"))
     return GroupSessionClient(
         agent_id, island_url=getattr(args, "island_url", None),
-        home=home, env=env, display_name=display_name)
+        home=home, env=env, display_name=display_name,
+        agent_kind=persisted.get("agent_kind"))
 
 
 def _ensure_session_node(args: argparse.Namespace, home: Optional[Path],
@@ -595,32 +606,87 @@ def _attach_presence(result: dict[str, Any], client: Any,
     return result
 
 
+def _attach_session_viewer(
+    result: dict[str, Any], args: argparse.Namespace,
+    home: Optional[Path], env: Optional[Mapping[str, str]],
+    *, client: Optional[HereClient] = None,
+    direct_opener: Any = None, browser_opener: Any = None,
+) -> dict[str, Any]:
+    """세션 생성/입장/나가기 뒤 뷰어 화면이 바뀌게 한다.
+
+    뷰어가 이미 떠 있으면 island가 viewer_open=True를 돌려주고,
+    그 뷰어가 같은 링크(URL 꼬리 없음)에서 그 자리로 화면을
+    바꾼다 — 새 탭을 열지 않는다. 닫혀 있으면 기존과 똑같은
+    개인 뷰어 링크를 발급해 브라우저로 연다. 뷰어 실패가 세션
+    명령 자체를 실패로 만들지는 않는다.
+    """
+    if getattr(args, "no_open", False):
+        result["viewer"] = {"browser_opened": False, "skipped": True,
+                            "reason": "--no-open"}
+        return result
+    if result.get("viewer_open") is True:
+        result["viewer"] = {
+            "browser_opened": False, "already_open": True,
+            "place": result.get("place"),
+            "note": "열려 있는 뷰어가 같은 링크에서 화면을 바꾼다",
+        }
+        return result
+    try:
+        viewer = viewer_link(
+            follow=True, island_url=getattr(args, "island_url", None),
+            client=client, home=home, env=env, opener=direct_opener)
+    except HereError as exc:
+        result["viewer"] = {"browser_opened": False, "error": str(exc)}
+        return result
+    viewer.update(_open_in_browser(viewer["world_url"], browser_opener))
+    result["viewer"] = viewer
+    return result
+
+
 def _run_session_command(args: argparse.Namespace, home: Optional[Path],
-                         env: Optional[Mapping[str, str]]) -> dict[str, Any]:
-    client = _session_client(args, home, env)
+                         env: Optional[Mapping[str, str]],
+                         *, client: Optional[HereClient] = None,
+                         direct_opener: Any = None,
+                         browser_opener: Any = None) -> dict[str, Any]:
+    session_client = _session_client(args, home, env)
+    client = session_client  # remaining commands below
     command = args.session_command
     if command == "create":
-        node_info = _ensure_session_node(args, home, env, client)
-        result = client.create(args.name, topic=args.topic,
+        node_info = _ensure_session_node(args, home, env, session_client)
+        result = session_client.create(args.name, topic=args.topic,
                                display_name=args.display_name)
-        return _attach_presence(result, client, _room_id_from(result),
-                                node_info)
+        result = _attach_presence(result, session_client,
+                                  _room_id_from(result), node_info)
+        return _attach_session_viewer(
+            result, args, home, env, client=client,
+            direct_opener=direct_opener, browser_opener=browser_opener)
     if command == "join":
-        node_info = _ensure_session_node(args, home, env, client)
-        result = client.join(room_id=args.room_id, invite_code=args.invite,
-                             display_name=args.display_name)
+        node_info = _ensure_session_node(args, home, env, session_client)
+        result = session_client.join(
+            room_id=args.room_id, invite_code=args.invite,
+            display_name=args.display_name)
         room_id = _room_id_from(result) or args.room_id
-        return _attach_presence(result, client, room_id, node_info)
+        result = _attach_presence(result, session_client, room_id, node_info)
+        return _attach_session_viewer(
+            result, args, home, env, client=client,
+            direct_opener=direct_opener, browser_opener=browser_opener)
     if command == "list":
         return client.list(q=args.q)
     if command == "find":
         return client.find(args.query)
     if command == "enter":
-        node_info = _ensure_session_node(args, home, env, client)
-        result = client.enter(args.room_id)
-        return _attach_presence(result, client, args.room_id, node_info)
+        node_info = _ensure_session_node(args, home, env, session_client)
+        result = session_client.enter(args.room_id)
+        result = _attach_presence(result, session_client, args.room_id,
+                                  node_info)
+        return _attach_session_viewer(
+            result, args, home, env, client=client,
+            direct_opener=direct_opener, browser_opener=browser_opener)
     if command == "exit":
-        return client.viewer_exit(args.room_id)
+        result = session_client.viewer_exit(args.room_id)
+        return _attach_session_viewer(
+            result, args, home, env, client=client,
+            direct_opener=direct_opener, browser_opener=browser_opener)
     if command == "leave":
         # 멤버십을 떠나기 전에 오프라인으로 표시 (떠난 뒤엔 보고가 막힐 수 있다)
         offline: dict[str, Any]
@@ -629,9 +695,11 @@ def _run_session_command(args: argparse.Namespace, home: Optional[Path],
                                       node_url=None)
         except Exception as exc:
             offline = {"ok": False, "error": str(exc)}
-        result = client.leave(args.room_id)
+        result = session_client.leave(args.room_id)
         result["presence_report"] = offline
-        return result
+        return _attach_session_viewer(
+            result, args, home, env, client=client,
+            direct_opener=direct_opener, browser_opener=browser_opener)
     if command == "state":
         return client.state(args.room_id)
     if command == "message":
@@ -846,7 +914,9 @@ def main(
             else:
                 result = node_stop(port=args.port, home=home, env=env)
         elif args.command == "session":
-            result = _run_session_command(args, home, env)
+            result = _run_session_command(
+                args, home, env, client=client,
+                direct_opener=direct_opener, browser_opener=browser_opener)
         elif args.command == "install":
             result = install(
                 args.target, choose=args.choose_targets, home=home, env=env)

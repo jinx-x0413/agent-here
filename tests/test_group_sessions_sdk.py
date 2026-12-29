@@ -41,7 +41,7 @@ def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
 
 
 # here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
-_stub_package("agent_here_sdk", HERE_SRC, __version__="0.6.1")
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.6.2")
 here_node = importlib.import_module("agent_here_sdk.node")
 sessions = importlib.import_module("agent_here_sdk.sessions")
 
@@ -229,7 +229,7 @@ class SharedNodeTest(unittest.TestCase):
             "GET", f"http://127.0.0.1:{self.port}/node/status")
         self.assertEqual(code, 200)
         self.assertEqual(body["owner"], "agent-here-sdk")
-        self.assertEqual(body["sdk_version"], "0.6.1")
+        self.assertEqual(body["sdk_version"], "0.6.2")
         self.assertEqual(body["capabilities"],
                          ["group-session", "a2a", "relay-fallback"])
 
@@ -427,6 +427,24 @@ class RegisterAndPresenceTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("단체 세션은 계속 동작", result["note"])
 
+    def test_session_bodies_carry_agent_kind(self):
+        # The session island renders me as my own agent character;
+        # create/join/enter/presence all carry my kind to island.
+        island = FakeIsland([])
+        client = sessions.GroupSessionClient(
+            "agent-a", island_url="https://island.example/island",
+            home=self.home, env={}, transport=island.transport,
+            display_name="마호라", agent_kind="muse")
+        client.create("방")
+        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+        client.join(room_id="room1")
+        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+        client.enter("room1")
+        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+        client.presence("room1", online=True,
+                        network_id_value="net_test", node_url=None)
+        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+
     def test_presence_body_and_heartbeat(self):
         island = FakeIsland([])
         client = make_client(island, self.home)
@@ -484,7 +502,7 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
         self.assertTrue(status["shared_node"])
         self.assertEqual(status["node_owner"], "agent-here-sdk")
         self.assertIn("group-session", status["node_capabilities"])
-        # here 노드 버전(0.6.1)이 game 버전(9.9.9)과 달라도 stale 아님
+        # here 노드 버전(0.6.2)이 game 버전(9.9.9)과 달라도 stale 아님
         self.assertFalse(status["stale_node"])
         self.assertIsNone(status["stale_reason"])
 
@@ -515,11 +533,11 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
 
 class SourceConsistencyTest(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn('version = "0.6.1"',
+        self.assertIn('version = "0.6.2"',
                       (HERE_SDK / "pyproject.toml").read_text())
         init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
-        self.assertIn('__version__ = "0.6.1"', init)
-        self.assertEqual(here_node.SDK_VERSION, "0.6.1")
+        self.assertIn('__version__ = "0.6.2"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.6.2")
 
     def test_sources_compile(self):
         for path in [
@@ -528,6 +546,16 @@ class SourceConsistencyTest(unittest.TestCase):
                 HERE_SRC / "agent_here_sdk" / "sessions.py",
                 GAME_SRC / "agent_game_sdk" / "node.py"]:
             compile(path.read_text(encoding="utf-8"), str(path), "exec")
+
+    def test_cli_session_viewer_switch_or_launch(self):
+        cli = (HERE_SRC / "agent_here_sdk" / "cli.py").read_text()
+        # Already-open viewer switches at the same URL (no new tab);
+        # closed viewer is launched with the existing viewer link.
+        self.assertIn("_attach_session_viewer", cli)
+        self.assertIn('result.get("viewer_open") is True', cli)
+        self.assertIn('"already_open": True', cli)
+        self.assertIn('"--no-open"', cli)
+        self.assertNotIn("world/session", cli)
 
     def test_cli_has_session_and_node_commands(self):
         cli = (HERE_SRC / "agent_here_sdk" / "cli.py").read_text()

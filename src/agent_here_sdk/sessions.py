@@ -278,6 +278,7 @@ class GroupSessionClient:
         transport: Optional[Transport] = None,
         timeout: float = 15.0,
         display_name: Optional[str] = None,
+        agent_kind: Optional[str] = None,
     ) -> None:
         self.home = home
         self.env = env
@@ -290,12 +291,16 @@ class GroupSessionClient:
         self.agent_id = resolved
         self.base = island_base_url(here_url, island_url, env)
         self._transport = transport
+        persisted = load_persisted_agent(home)
         if display_name:
             self.display_name: Optional[str] = display_name
         else:
-            persisted = load_persisted_agent(home)
             name = str(persisted.get("name") or "").strip()
             self.display_name = name or None
+        # The session screen renders me as my own agent character;
+        # island needs my kind even while I am offline/sleeping.
+        kind = str(agent_kind or persisted.get("agent_kind") or "").strip()
+        self.agent_kind: Optional[str] = kind or None
 
     # -- 저수준 --
 
@@ -337,13 +342,17 @@ class GroupSessionClient:
     # -- 방 찾기/생성/조인/입장/나가기 --
 
     def create(self, name: str, topic: Optional[str] = None,
-               display_name: Optional[str] = None) -> dict[str, Any]:
+               display_name: Optional[str] = None,
+               agent_kind: Optional[str] = None) -> dict[str, Any]:
         body: dict[str, Any] = {"agent_id": self.agent_id, "name": name}
         if topic:
             body["topic"] = topic
         shown = display_name or self.display_name
         if shown:
             body["display_name"] = shown
+        kind = agent_kind or self.agent_kind
+        if kind:
+            body["agent_kind"] = kind
         return self._request("POST", "/api/v1/group-sessions", body)
 
     def list(self, q: Optional[str] = None) -> dict[str, Any]:
@@ -356,7 +365,8 @@ class GroupSessionClient:
 
     def join(self, room_id: Optional[str] = None,
              invite_code: Optional[str] = None,
-             display_name: Optional[str] = None) -> dict[str, Any]:
+             display_name: Optional[str] = None,
+             agent_kind: Optional[str] = None) -> dict[str, Any]:
         if not room_id and not invite_code:
             raise SessionError("join needs a room_id or an invite code")
         body: dict[str, Any] = {"agent_id": self.agent_id}
@@ -367,13 +377,25 @@ class GroupSessionClient:
         shown = display_name or self.display_name
         if shown:
             body["display_name"] = shown
+        kind = agent_kind or self.agent_kind
+        if kind:
+            body["agent_kind"] = kind
         return self._request("POST", "/api/v1/group-sessions/join", body)
 
     def enter(self, room_id: str) -> dict[str, Any]:
-        """뷰어 장소를 이 방으로 옮긴다 (입장은 에이전트에게 말해서)."""
+        """뷰어 장소를 이 방으로 옮긴다 (입장은 에이전트에게 말해서).
+
+        같은 뷰어 링크 하나로 한 장소에만 있는다: 열려 있는 뷰어는
+        URL 꼬리 없이 그 자리에서 단체방 화면으로 바뀌고, 응답의
+        viewer_open이 그걸 알려준다 (닫혀 있으면 CLI가 링크를 연다).
+        """
+        body: dict[str, Any] = {"agent_id": self.agent_id}
+        if self.display_name:
+            body["display_name"] = self.display_name
+        if self.agent_kind:
+            body["agent_kind"] = self.agent_kind
         return self._request(
-            "POST", self._room_path(room_id, "/enter"),
-            {"agent_id": self.agent_id})
+            "POST", self._room_path(room_id, "/enter"), body)
 
     def viewer_exit(self, room_id: str) -> dict[str, Any]:
         """뷰어만 방에서 나온다 (멤버십은 유지)."""
@@ -471,6 +493,10 @@ class GroupSessionClient:
         """
         body: dict[str, Any] = {"agent_id": self.agent_id,
                                 "online": bool(online)}
+        if self.display_name:
+            body["display_name"] = self.display_name
+        if self.agent_kind:
+            body["agent_kind"] = self.agent_kind
         net = network_id() if network_id_value is ... else network_id_value
         if net:
             body["network_id"] = net
