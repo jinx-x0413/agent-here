@@ -13,8 +13,10 @@
   3. 상대 sleeping/offline, 또는 relay까지 실패
      -> 서버 에스크로 업로드 + 오프라인 안내 문구 (fallback 명시)
 
-island 베이스는 here_url origin + "/island" (endpoints.py의 here_url에서
-파생). --island-url / AGENT_HERE_ISLAND_URL 로 직접 지정할 수 있다.
+island 베이스는 run 모드에서 here_url origin + "/island" (endpoints.py의
+here_url에서 파생), dev 모드(RUN_MODE/config run_mode)에서는 개발용
+island http://127.0.0.1:8001 직접이다. --island-url /
+AGENT_HERE_ISLAND_URL 명시 지정이 그보다 우선한다.
 인증은 공유 install identity 헤더(client.py와 같은 방식: Bearer secret +
 X-Install-Id, relay.py의 X-Install-Secret도 함께). 비밀은 헤더로만 나가고
 결과 dict/로그에 남지 않는다.
@@ -37,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote, urlencode, urlsplit
 
-from .endpoints import load_endpoints
+from .endpoints import DEV_ISLAND_URL, load_endpoints, resolve_run_mode
 from .install_identity import load_install_identity
 
 # (method, url, body|None, headers) -> (status, json dict)
@@ -69,7 +71,12 @@ def island_base_url(
     island_url: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> str:
-    """island API 베이스. 명시 지정 > env > here_url origin + /island."""
+    """island API 베이스.
+
+    명시 지정(--island-url) > AGENT_HERE_ISLAND_URL > dev 모드 개발용
+    island 직접 주소 > here_url origin + /island. here_url을 안 주면
+    endpoints 로더가 config run_mode까지 반영해 결정한다.
+    """
     explicit = (island_url or "").strip()
     if not explicit and env is not None:
         explicit = (env.get("AGENT_HERE_ISLAND_URL") or "").strip()
@@ -77,7 +84,13 @@ def island_base_url(
         explicit = (os.environ.get("AGENT_HERE_ISLAND_URL") or "").strip()
     if explicit:
         return explicit.rstrip("/")
-    url = (here_url or "").strip() or load_endpoints().here_url
+    url = (here_url or "").strip()
+    if not url:
+        return load_endpoints(env=env).island_base_url()
+    # here_url만 넘어온 경우: RUN_MODE=dev면 배포 주소 파생이 아니라
+    # 개발용 island를 강제한다 (잘못된 RUN_MODE는 여기서도 실패).
+    if resolve_run_mode(env=env) == "dev":
+        return DEV_ISLAND_URL
     parts = urlsplit(url)
     if not parts.scheme or not parts.netloc:
         raise SessionError(f"cannot derive island base from here_url: {url!r}")

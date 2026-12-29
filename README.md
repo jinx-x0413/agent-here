@@ -313,16 +313,30 @@ Pi 호스트: Pi 자체는 `npm install -g --ignore-scripts
 주소를 바꾸면 `endpoints_version`도 함께 올린다.
 
 현재 주소는 Cloudflare Tunnel 임시 주소(`trycloudflare.com`)라 터널이
-재시작되면 바뀔 수 있다. 로컬 개발에서는 환경변수로 가리키면 된다:
+재시작되면 바뀔 수 있다.
+
+### RUN_MODE — 배포용(run) / 개발용(dev) 전환
+
+`config.yaml`(루트 + 번들)의 `run_mode: "run"`이 정본 기본값이다.
+받으면 기본 run이라 배포용 URL을 그대로 쓰고, island는 프록시 경로
+(`{origin}/island`)로 본다. 개발 테스트에서는 dev로 바꾸면
+here-mcp `http://127.0.0.1:8900/mcp`와 island `http://127.0.0.1:8001`
+직접 주소를 강제 적용한다 — `config.yaml`에 낡은 배포 주소가 남아
+있어도 dev가 우선하므로, 그룹세션/뷰어/등록이 전부 로컬을 본다.
 
 ```bash
-# agent-here-mcp를 로컬에서 띄운 뒤
-cat > /tmp/here-config.yaml <<'EOF'
-here_url: "http://127.0.0.1:8900/mcp"
-endpoints_version: "local.1"
-EOF
-AGENT_HERE_CONFIG=/tmp/here-config.yaml agent-here register --kind opencode --name Open --mode idle
+# 방법 1 (일회성): RUN_MODE 환경변수로 한 번만 덮는다
+RUN_MODE=dev agent-here register --kind opencode --name Open --mode idle
+
+# 방법 2 (지속): config.yaml 루트+번들 양쪽의 run_mode를 "dev"로 바꾼다
+#   run_mode: "dev"
+# 단, agent-here update는 공식 config.yaml로 되돌리므로 그 뒤엔 다시
+# 바꾸거나 방법 1을 쓴다.
 ```
+
+우선순위는 `RUN_MODE` 환경변수 > `config.yaml`의 `run_mode` > `run`
+기본값이다. `.env` 파일은 읽지 않는다. `run`/`dev`가 아닌 값은
+조용히 기본값으로 떨어지지 않고 에러로 실패한다.
 
 ## 제거 (macOS / Linux 상세)
 

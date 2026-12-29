@@ -13,8 +13,8 @@ agent_id 결정 순서:
 정체성 파일에만 있고 agent.json·결과·로그에는 복사하지 않는다.
 
 전송은 agent-here-mcp의 ``here`` 도구가 1순위다. MCP에 닿지 않으면
-here_url의 origin에서 island presence API
-(``POST {origin}/island/presence``)로 직접 보내고 ``via``에
+island presence API(run: ``POST {origin}/island/presence`` 프록시 경로,
+dev: ``POST http://127.0.0.1:8001/presence`` 직접)로 보내고 ``via``에
 ``"island-direct"``라고 표시한다.
 """
 from __future__ import annotations
@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from .client import HereClient, HereError, HereUnreachableError
+from .endpoints import Endpoints
 from .install_identity import (
     InstallIdentityError,
     ensure_install_identity,
@@ -188,13 +189,13 @@ def _persist_identity(
     return path
 
 
-def _direct_presence_url(here_url: str) -> str:
-    parts = urllib.parse.urlsplit(here_url)
-    return f"{parts.scheme}://{parts.netloc}/island/presence"
+def _direct_presence_url(endpoints: Endpoints) -> str:
+    # run: {origin}/island/presence, dev: http://127.0.0.1:8001/presence
+    return f"{endpoints.island_base_url()}/presence"
 
 
 def _post_direct(
-    here_url: str,
+    endpoints: Endpoints,
     payload: dict[str, Any],
     *,
     env: Optional[Mapping[str, str]] = None,
@@ -206,7 +207,7 @@ def _post_direct(
     if token:
         headers["X-Presence-Token"] = token
     request = urllib.request.Request(
-        _direct_presence_url(here_url),
+        _direct_presence_url(endpoints),
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
         method="POST",
@@ -241,9 +242,9 @@ def _island_base(
         base = island_url.rstrip("/")
         return base, f"{base}/world"
     here_client = client or HereClient()
-    parts = urllib.parse.urlsplit(here_client.endpoints.here_url)
-    origin = f"{parts.scheme}://{parts.netloc}"
-    return f"{origin}/island", f"{origin}/island/world"
+    # run: {origin}/island + /island/world, dev: 127.0.0.1:8001 + /world
+    base = here_client.endpoints.island_base_url()
+    return base, f"{base}/world"
 
 
 def _post_identity_json(
@@ -588,7 +589,7 @@ def register(
             payload["target"] = target
         try:
             direct = _post_direct(
-                here_client.endpoints.here_url,
+                here_client.endpoints,
                 payload,
                 env=env,
                 opener=direct_opener,
@@ -597,7 +598,7 @@ def register(
             raise HereError(
                 f"agent here MCP unreachable ({mcp_exc}); "
                 f"direct island presence POST to "
-                f"{_direct_presence_url(here_client.endpoints.here_url)} "
+                f"{_direct_presence_url(here_client.endpoints)} "
                 f"also failed: {direct_exc}"
             ) from direct_exc
         return {
@@ -616,12 +617,12 @@ def register(
 
 
 def _get_direct_presence(
-    here_url: str, agent_id: str, *, opener: Optional[Opener] = None
+    endpoints: Endpoints, agent_id: str, *, opener: Optional[Opener] = None
 ) -> Optional[dict[str, Any]]:
     """island에 이미 있는 presence (없으면 None). 폴백 시 상태 유지용."""
     quoted = urllib.parse.quote(agent_id, safe="")
     request = urllib.request.Request(
-        f"{_direct_presence_url(here_url)}/{quoted}",
+        f"{_direct_presence_url(endpoints)}/{quoted}",
         headers={"Accept": "application/json"},
         method="GET",
     )
@@ -702,7 +703,7 @@ def react(
         )
     except HereUnreachableError as mcp_exc:
         existing = _get_direct_presence(
-            here_client.endpoints.here_url, resolved_id, opener=direct_opener
+            here_client.endpoints, resolved_id, opener=direct_opener
         ) or {}
         try:
             kept_anchor = normalize_anchor(existing.get("anchor"))
@@ -729,7 +730,7 @@ def react(
             payload["reaction_ttl_s"] = reaction_ttl_s
         try:
             direct = _post_direct(
-                here_client.endpoints.here_url,
+                here_client.endpoints,
                 payload,
                 env=env,
                 opener=direct_opener,
@@ -738,7 +739,7 @@ def react(
             raise HereError(
                 f"agent here MCP unreachable ({mcp_exc}); "
                 f"direct island presence POST to "
-                f"{_direct_presence_url(here_client.endpoints.here_url)} "
+                f"{_direct_presence_url(here_client.endpoints)} "
                 f"also failed: {direct_exc}"
             ) from direct_exc
         return {
@@ -770,7 +771,8 @@ def world_context(
     원시 지도를 노출받지 않고 landmark/agent/nearest_agent/group/
     center 같은 의미 목적지를 고르기 위한 읽기 전용 조회다. 전송은
     MCP `here_world_context`가 1순위, MCP에 닿지 않으면 island
-    ``GET {origin}/island/world-context`` 직접 조회, 둘 다 안 되면
+    ``GET {island_base}/world-context`` 직접 조회(run 프록시/dev 직접),
+    둘 다 안 되면
     로컬에 아는 랜드마크 목록만 정직하게 돌려준다(agents는 모름).
     agent_id를 생략하면 저장된 정체성을 쓴다(없으면 생략).
     """
@@ -783,8 +785,7 @@ def world_context(
         result = here_client.world_context(resolved_id)
         return {**result, "via": "here-mcp"}
     except HereUnreachableError as mcp_exc:
-        parts = urllib.parse.urlsplit(here_client.endpoints.here_url)
-        url = f"{parts.scheme}://{parts.netloc}/island/world-context"
+        url = f"{here_client.endpoints.island_base_url()}/world-context"
         if resolved_id:
             url += "?" + urllib.parse.urlencode({"agent_id": resolved_id})
         request = urllib.request.Request(
@@ -852,8 +853,9 @@ def viewer_link(
     직접 고른 agent_id만 저장돼 있고 공유 정체성이 없으면 그 id의
     소유 비밀을 만들지 않는다(남의 presence를 claim하지 않기 위해).
     island_url을 주면 그 베이스(예: http://127.0.0.1:8001) 기준으로
-    /viewer/ticket + /world 를 쓰고, 생략하면 here_url origin의
-    프록시 경로 /island/viewer/ticket + /island/world 를 쓴다.
+    /viewer/ticket + /world 를 쓰고, 생략하면 run 모드에서는 here_url
+    origin의 프록시 경로 /island/viewer/ticket + /island/world, dev
+    모드에서는 개발용 island http://127.0.0.1:8001 기준으로 쓴다.
     """
     persisted = load_persisted_identity(home)
     saved_id = persisted.get("agent_id")

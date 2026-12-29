@@ -41,7 +41,7 @@ def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
 
 
 # here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
-_stub_package("agent_here_sdk", HERE_SRC, __version__="0.6.0")
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.6.1")
 here_node = importlib.import_module("agent_here_sdk.node")
 sessions = importlib.import_module("agent_here_sdk.sessions")
 
@@ -229,7 +229,7 @@ class SharedNodeTest(unittest.TestCase):
             "GET", f"http://127.0.0.1:{self.port}/node/status")
         self.assertEqual(code, 200)
         self.assertEqual(body["owner"], "agent-here-sdk")
-        self.assertEqual(body["sdk_version"], "0.6.0")
+        self.assertEqual(body["sdk_version"], "0.6.1")
         self.assertEqual(body["capabilities"],
                          ["group-session", "a2a", "relay-fallback"])
 
@@ -484,7 +484,7 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
         self.assertTrue(status["shared_node"])
         self.assertEqual(status["node_owner"], "agent-here-sdk")
         self.assertIn("group-session", status["node_capabilities"])
-        # here 노드 버전(0.6.0)이 game 버전(9.9.9)과 달라도 stale 아님
+        # here 노드 버전(0.6.1)이 game 버전(9.9.9)과 달라도 stale 아님
         self.assertFalse(status["stale_node"])
         self.assertIsNone(status["stale_reason"])
 
@@ -515,11 +515,11 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
 
 class SourceConsistencyTest(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn('version = "0.6.0"',
+        self.assertIn('version = "0.6.1"',
                       (HERE_SDK / "pyproject.toml").read_text())
         init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
-        self.assertIn('__version__ = "0.6.0"', init)
-        self.assertEqual(here_node.SDK_VERSION, "0.6.0")
+        self.assertIn('__version__ = "0.6.1"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.6.1")
 
     def test_sources_compile(self):
         for path in [

@@ -4,3 +4,6 @@
 # trycloudflare 주소는 터널 재시작 시 바뀔 수 있다.
 here_url: "https://fairly-meter-ext-bright.trycloudflare.com/here/mcp"
 endpoints_version: "2026-12-13.1"
+# run(기본)=배포용 URL, dev=개발용 URL 강제 (here-mcp 127.0.0.1:8900, island 127.0.0.1:8001).
+# 일회성 오버라이드: RUN_MODE=dev 환경변수. .env는 읽지 않는다.
+run_mode: "run"

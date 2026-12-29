@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 try:  # 패키지 __init__이 버전을 먼저 정의한다 (full repo)
     from . import __version__ as SDK_VERSION
 except Exception:  # 부분 작업본/스텁 패키지에서 직접 로드될 때
-    SDK_VERSION = "0.6.0"
+    SDK_VERSION = "0.6.1"
 
 from .sessions import GroupSessionClient, SessionError, local_node_url, network_id, resolve_agent_id
 

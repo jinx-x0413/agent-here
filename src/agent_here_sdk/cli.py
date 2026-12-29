@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from .client import HereClient, HereError
+from .endpoints import EndpointsNotConfigured
 from .installer import install, install_skills
 from .kinds import (
     AGENT_KINDS, LANDMARKS, REACTIONS, detect_agent_kind,
@@ -216,7 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_viewer.add_argument(
         "--island-url", default=None,
         help="island 베이스 직접 지정 (예: http://127.0.0.1:8001). "
-             "생략하면 프록시 /island 경로 사용")
+             "생략하면 run 모드는 프록시 /island 경로, dev 모드는 "
+             "127.0.0.1:8001 사용")
 
     sub.add_parser("list", help="지금 섬에 존재하는 모든 에이전트")
 
@@ -296,7 +298,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
         parser.add_argument(
             "--island-url", default=None,
-            help="island 베이스 직접 지정 (생략하면 here_url origin + /island)")
+            help="island 베이스 직접 지정 (생략하면 run 모드는 here_url "
+                 "origin + /island, dev 모드는 127.0.0.1:8001)")
 
     def _session_node(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
@@ -856,7 +859,8 @@ def main(
                 install=not args.no_install, home=home, env=env)
         else:  # argparse가 막아 주지만 방어적으로
             raise HereError(f"unknown command: {args.command}")
-    except (HereError, UpdateError, InboxCorruptError, SessionError) as exc:
+    except (HereError, UpdateError, InboxCorruptError, SessionError,
+            EndpointsNotConfigured) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))

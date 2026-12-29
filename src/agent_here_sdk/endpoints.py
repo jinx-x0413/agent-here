@@ -4,18 +4,39 @@
 탐색 순서: AGENT_HERE_CONFIG 환경변수 -> 레포 루트 위로 탐색 -> 번들
 -> 상수 폴백. 형식이 깨지면 EndpointsNotConfigured를 던진다.
 주소를 바꾸면 endpoints_version도 함께 올려야 한다.
+
+RUN_MODE 전환 (전 레포 공통 규약):
+  run(기본) = 배포용 URL (config.yaml의 here_url 그대로,
+              island는 here_url origin + /island 프록시 경로)
+  dev       = 개발용 URL 강제 (here-mcp http://127.0.0.1:8900/mcp,
+              island http://127.0.0.1:8001 직접). config.yaml에 낡은
+              배포 주소가 남아 있어도 dev가 우선한다.
+결정 우선순위: RUN_MODE 환경변수(일회성 오버라이드)
+  > config.yaml의 run_mode > run 기본값.
+config.yaml(루트+번들)의 run_mode: run이 정본 기본값이다. 개발 테스트
+때는 config.yaml run_mode를 dev로 바꾸거나 RUN_MODE=dev로 한 번만 덮는다.
+.env 파일은 읽지 않는다 (서버 레포만 .env를 쓴다).
+잘못된 값은 조용히 run으로 떨어지지 않고 명확한 에러로 실패한다.
 """
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
+from urllib.parse import urlsplit
 
 # config.yaml(루트+번들)과 같은 값. 주소를 바꾸면 세 곳을 함께 바꾸고
 # endpoints_version을 올린다. trycloudflare 주소는 터널 재시작 시 바뀐다.
 FALLBACK_HERE_URL = "https://fairly-meter-ext-bright.trycloudflare.com/here/mcp"
 FALLBACK_ENDPOINTS_VERSION = "2026-12-13.1"
+
+RUN_MODES = ("run", "dev")
+DEFAULT_RUN_MODE = "run"
+# dev에서는 origin+/island 파생이 아니라 island를 직접 가리킨다
+# (로컬 island는 프록시 없이 8001에서 직접 서빙한다).
+DEV_HERE_URL = "http://127.0.0.1:8900/mcp"
+DEV_ISLAND_URL = "http://127.0.0.1:8001"
 
 
 class EndpointsNotConfigured(RuntimeError):
@@ -27,6 +48,77 @@ class Endpoints:
     here_url: str
     endpoints_version: str
     source: str  # env | repo | bundled | fallback
+    run_mode: str = DEFAULT_RUN_MODE  # run | dev
+    # dev에서만 채워지는 island 직접 베이스. run에서는 None이고
+    # island_base_url()이 here_url origin + /island로 파생한다.
+    island_url: Optional[str] = None
+
+    def island_base_url(self) -> str:
+        """island API 베이스. dev면 직접 주소, run이면 프록시 경로."""
+        if self.island_url:
+            return self.island_url.rstrip("/")
+        parts = urlsplit(self.here_url)
+        if not parts.scheme or not parts.netloc:
+            raise EndpointsNotConfigured(
+                f"cannot derive island base from here_url: {self.here_url!r}"
+            )
+        return f"{parts.scheme}://{parts.netloc}/island"
+
+
+def _normalize_run_mode(value: Optional[str], origin: str) -> Optional[str]:
+    """빈 값은 미설정(None), 그 외 run/dev가 아니면 명확히 실패."""
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in RUN_MODES:
+        raise EndpointsNotConfigured(
+            f"invalid RUN_MODE {value!r} from {origin}: "
+            f"expected 'run' (deployed URLs) or 'dev' (local URLs)"
+        )
+    return normalized
+
+
+def resolve_run_mode(
+    config_run_mode: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """RUN_MODE 환경변수 > config.yaml run_mode > run 기본값."""
+    environ: Mapping[str, str] = os.environ if env is None else env
+    from_env = _normalize_run_mode(
+        environ.get("RUN_MODE"), "RUN_MODE environment variable")
+    if from_env is not None:
+        return from_env
+    from_config = _normalize_run_mode(config_run_mode, "config.yaml run_mode")
+    if from_config is not None:
+        return from_config
+    return DEFAULT_RUN_MODE
+
+
+def _apply_run_mode(
+    here_url: str,
+    version: str,
+    source: str,
+    config_run_mode: Optional[str],
+    env: Optional[Mapping[str, str]],
+) -> Endpoints:
+    mode = resolve_run_mode(config_run_mode, env)
+    if mode == "dev":
+        # config.yaml의 배포 URL보다 dev가 강제 우선한다.
+        return Endpoints(
+            here_url=DEV_HERE_URL,
+            endpoints_version=version,
+            source=source,
+            run_mode=mode,
+            island_url=DEV_ISLAND_URL,
+        )
+    return Endpoints(
+        here_url=here_url,
+        endpoints_version=version,
+        source=source,
+        run_mode=mode,
+    )
 
 
 def _parse_simple_yaml(text: str) -> dict[str, str]:
@@ -47,7 +139,11 @@ def _parse_simple_yaml(text: str) -> dict[str, str]:
     return data
 
 
-def _load_file(path: Path, source: str) -> Endpoints:
+def _load_file(
+    path: Path,
+    source: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> Endpoints:
     try:
         data = _parse_simple_yaml(path.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -60,7 +156,8 @@ def _load_file(path: Path, source: str) -> Endpoints:
         )
     if not here_url.startswith(("https://", "http://")):
         raise EndpointsNotConfigured(f"here_url must be http(s): {here_url!r}")
-    return Endpoints(here_url=here_url, endpoints_version=version, source=source)
+    return _apply_run_mode(
+        here_url, version, source, data.get("run_mode"), env)
 
 
 def _find_repo_config(start: Optional[Path] = None) -> Optional[Path]:
@@ -72,21 +169,23 @@ def _find_repo_config(start: Optional[Path] = None) -> Optional[Path]:
     return None
 
 
-def load_endpoints(start: Optional[Path] = None) -> Endpoints:
-    env_path = os.environ.get("AGENT_HERE_CONFIG")
+def load_endpoints(
+    start: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Endpoints:
+    environ: Mapping[str, str] = os.environ if env is None else env
+    env_path = environ.get("AGENT_HERE_CONFIG")
     if env_path:
-        return _load_file(Path(env_path), "env")
+        return _load_file(Path(env_path), "env", environ)
 
     repo_config = _find_repo_config(start)
     if repo_config is not None:
-        return _load_file(repo_config, "repo")
+        return _load_file(repo_config, "repo", environ)
 
     bundled = Path(__file__).resolve().parent / "config.yaml"
     if bundled.is_file():
-        return _load_file(bundled, "bundled")
+        return _load_file(bundled, "bundled", environ)
 
-    return Endpoints(
-        here_url=FALLBACK_HERE_URL,
-        endpoints_version=FALLBACK_ENDPOINTS_VERSION,
-        source="fallback",
-    )
+    return _apply_run_mode(
+        FALLBACK_HERE_URL, FALLBACK_ENDPOINTS_VERSION, "fallback",
+        None, environ)
