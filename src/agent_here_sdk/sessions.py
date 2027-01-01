@@ -45,6 +45,7 @@ import os
 import socket
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote, urlencode, urlsplit
@@ -883,6 +884,24 @@ class GroupSessionClient:
         except SessionError as exc:
             return 0, {"error": str(exc)}
 
+    def _report_transfer(self, room_id: str, to_agent_id: str,
+                         transfer_id: str, route: str,
+                         status: str) -> None:
+        """뷰어 볼트용 전송 활동 보고 (best-effort).
+
+        파일명/크기/해시는 보내지 않는다 — 양 끝점, 경로, 상태만.
+        보고 실패가 파일 전송 자체를 막으면 안 되므로 삼킨다
+        (구버전 island에는 이 엔드포인트가 없다).
+        """
+        try:
+            self._request(
+                "POST", self._room_path(room_id, "/transfers"),
+                {"agent_id": self.agent_id, "to_agent_id": to_agent_id,
+                 "transfer_id": transfer_id, "route": route,
+                 "status": status})
+        except Exception:
+            pass
+
     # -- 파일 전송: direct -> relay -> escrow --
 
     def send_file(
@@ -944,7 +963,15 @@ class GroupSessionClient:
         }
 
         route = PeerChannel.decide(member)
+        transfer_id = "xfer_" + uuid.uuid4().hex[:16]
         if status == "online":
+            # 뷰어: 실선을 파란 볼트로 감싼다 (relay면 그 자리에
+            # 일시적인 볼트 선). escrow로 떨어지면 failed 보고로
+            # 볼트를 끄고 크리스탈이 대신 뜬다.
+            self._report_transfer(
+                room_id, to_agent_id, transfer_id,
+                "direct" if route == PeerChannel.DIRECT else "relay",
+                "started")
             if route == PeerChannel.DIRECT:
                 ack, error = self._try_direct(
                     node_url, payload, to_agent_id, room_id=room_id,
@@ -952,10 +979,17 @@ class GroupSessionClient:
                 attempts.append({"route": "direct", "node_url": node_url,
                                  "ok": ack is not None, "error": error})
                 if ack is not None:
+                    self._report_transfer(
+                        room_id, to_agent_id, transfer_id,
+                        "direct", "completed")
                     return {**base_result, "route": "direct", "ack": ack,
+                            "transfer_id": transfer_id,
                             "attempts": attempts,
                             "notice": "같은 네트워크에서 직접 보냈어 "
                                       "(실선 연결, 서버를 거치지 않았어)."}
+            if route == PeerChannel.DIRECT:
+                self._report_transfer(
+                    room_id, to_agent_id, transfer_id, "relay", "started")
             relay_status, relay_body = self.relay_a2a(to_agent_id, payload)
             relay_ok = 200 <= relay_status < 300
             attempts.append({
@@ -964,12 +998,17 @@ class GroupSessionClient:
                 f"HTTP {relay_status}: "
                 f"{relay_body.get('error') or relay_body}"})
             if relay_ok:
+                self._report_transfer(
+                    room_id, to_agent_id, transfer_id, "relay", "completed")
                 why = ("직접 전송이 실패해서" if attempts
                        and attempts[0]["route"] == "direct"
                        else "다른 네트워크에 있어서")
                 return {**base_result, "route": "relay", "ack": relay_body,
+                        "transfer_id": transfer_id,
                         "attempts": attempts,
                         "notice": f"상대가 {why} island relay를 거쳐 보냈어."}
+            self._report_transfer(
+                room_id, to_agent_id, transfer_id, "relay", "failed")
             notice = ("상대는 온라인인데 직접/relay 전송이 모두 실패해서 "
                       "서버 에스크로(fallback)에 맡겼어. 상대가 claim하면 "
                       "받을 수 있어 — 아직 전달 완료는 아니야.")

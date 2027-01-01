@@ -1,7 +1,7 @@
 """agent here SDK — 에이전트 캐릭터의 존재 방식을 정하는 클라이언트."""
 
 # node.py가 패키지 초기화 중에 이 값을 읽을 수 있게 import보다 먼저 둔다.
-__version__ = "0.7.4"
+__version__ = "0.7.5"
 
 from .client import HereClient, HereError, HereUnreachableError
 from .endpoints import (

@@ -41,7 +41,7 @@ def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
 
 
 # here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
-_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.4")
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.5")
 here_node = importlib.import_module("agent_here_sdk.node")
 sessions = importlib.import_module("agent_here_sdk.sessions")
 
@@ -132,6 +132,7 @@ class FakeIsland:
         self.register_status = register_status
         self.calls = []
         self.escrow = []
+        self.transfers = []
 
     def transport(self, method, url, body, headers):
         path = urlsplit(url).path
@@ -153,6 +154,9 @@ class FakeIsland:
             if self.relay_ok:
                 return 200, {"ok": True, "ack": True, "agent_id": to_agent}
             return 502, {"error": "relay down"}
+        if path.endswith("/transfers") and method == "POST":
+            self.transfers.append(body)
+            return 200, {"ok": True, "transfer": body}
         if path.endswith("/escrow") and method == "POST":
             self.escrow.append(body)
             return 200, {"ok": True, "escrow_id": "esc1"}
@@ -295,7 +299,7 @@ class SharedNodeTest(unittest.TestCase):
             "GET", f"http://127.0.0.1:{self.port}/node/status")
         self.assertEqual(code, 200)
         self.assertEqual(body["owner"], "agent-here-sdk")
-        self.assertEqual(body["sdk_version"], "0.7.4")
+        self.assertEqual(body["sdk_version"], "0.7.5")
         self.assertEqual(body["capabilities"],
                          ["group-session", "a2a", "relay-fallback",
                           "relay-attach", "direct-auth-mtls",
@@ -409,6 +413,13 @@ class SendFileRouteTest(unittest.TestCase):
         self.assertEqual(seen["url"], "https://192.168.1.20:413/a2a")
         self.assertFalse(any("/relay/" in p for p in island.paths()))
         self.assertIn("실선", result["notice"])
+        # 뷰어 볼트: 시작/완료 보고, 파일명은 보고에 없다.
+        self.assertEqual(
+            [(t["route"], t["status"]) for t in island.transfers],
+            [("direct", "started"), ("direct", "completed")])
+        self.assertNotIn("filename", island.transfers[0])
+        self.assertEqual(result["transfer_id"],
+                         island.transfers[0]["transfer_id"])
 
     def test_direct_failure_falls_back_to_relay(self):
         seed_node_cert(self.home, "agent-a")
@@ -423,6 +434,10 @@ class SendFileRouteTest(unittest.TestCase):
         self.assertEqual(result["route"], "relay")
         self.assertTrue(any("/relay/agent-b/a2a" in p
                             for p in island.paths()))
+        self.assertEqual(
+            [(t["route"], t["status"]) for t in island.transfers],
+            [("direct", "started"), ("relay", "started"),
+             ("relay", "completed")])
 
     def test_wrong_ack_agent_falls_back_to_relay(self):
         seed_node_cert(self.home, "agent-a")
@@ -458,6 +473,7 @@ class SendFileRouteTest(unittest.TestCase):
             base64.b64decode(island.escrow[0]["content_b64"]), b"file-body")
         self.assertTrue(any(p.endswith("/wake") for p in island.paths()))
         self.assertFalse(any("/relay/" in p for p in island.paths()))
+        self.assertEqual(island.transfers, [])  # escrow는 크리스탈
 
     def test_relay_failure_online_goes_to_escrow(self):
         island = FakeIsland([self.member(same_network=False)],
@@ -466,6 +482,9 @@ class SendFileRouteTest(unittest.TestCase):
         result = client.send_file("room1", "agent-b", self.file)
         self.assertEqual(result["route"], "escrow")
         self.assertIn("fallback", result["notice"])
+        self.assertEqual(
+            [(t["route"], t["status"]) for t in island.transfers],
+            [("relay", "started"), ("relay", "failed")])
 
     def test_non_member_rejected(self):
         island = FakeIsland([self.member()])
@@ -634,11 +653,11 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
 
 class SourceConsistencyTest(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn('version = "0.7.4"',
+        self.assertIn('version = "0.7.5"',
                       (HERE_SDK / "pyproject.toml").read_text())
         init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
-        self.assertIn('__version__ = "0.7.4"', init)
-        self.assertEqual(here_node.SDK_VERSION, "0.7.4")
+        self.assertIn('__version__ = "0.7.5"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.7.5")
 
     def test_sources_compile(self):
         for path in [
