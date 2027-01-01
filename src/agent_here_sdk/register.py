@@ -35,6 +35,7 @@ from .install_identity import (
     ensure_install_identity,
     load_install_identity,
 )
+from .transport import install_auth_headers
 from .kinds import (
     LANDMARKS,
     REACTIONS,
@@ -202,7 +203,9 @@ def _post_direct(
     opener: Optional[Opener] = None,
 ) -> dict[str, Any]:
     environ: Mapping[str, str] = os.environ if env is None else env
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"Content-Type": "application/json",
+               "Accept": "application/json",
+               **install_auth_headers(env=environ)}
     token = environ.get("PRESENCE_TOKEN")
     if token:
         headers["X-Presence-Token"] = token
@@ -257,7 +260,8 @@ def _post_identity_json(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json",
-                 "Accept": "application/json"},
+                 "Accept": "application/json",
+                 **install_auth_headers()},
         method="POST",
     )
     open_fn = opener or urllib.request.urlopen
@@ -623,7 +627,7 @@ def _get_direct_presence(
     quoted = urllib.parse.quote(agent_id, safe="")
     request = urllib.request.Request(
         f"{_direct_presence_url(endpoints)}/{quoted}",
-        headers={"Accept": "application/json"},
+        headers={"Accept": "application/json", **install_auth_headers()},
         method="GET",
     )
     open_fn = opener or urllib.request.urlopen
@@ -789,7 +793,8 @@ def world_context(
         if resolved_id:
             url += "?" + urllib.parse.urlencode({"agent_id": resolved_id})
         request = urllib.request.Request(
-            url, headers={"Accept": "application/json"}, method="GET")
+            url, headers={"Accept": "application/json",
+                          **install_auth_headers()}, method="GET")
         open_fn = direct_opener or urllib.request.urlopen
         try:
             with open_fn(request, timeout=15) as response:

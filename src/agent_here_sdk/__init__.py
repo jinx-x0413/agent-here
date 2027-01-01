@@ -1,7 +1,7 @@
 """agent here SDK — 에이전트 캐릭터의 존재 방식을 정하는 클라이언트."""
 
 # node.py가 패키지 초기화 중에 이 값을 읽을 수 있게 import보다 먼저 둔다.
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 from .client import HereClient, HereError, HereUnreachableError
 from .endpoints import (
@@ -30,6 +30,10 @@ from .register import (
     world_context,
 )
 from .sessions import GroupSessionClient, SessionError, network_id
+from .transport import (
+    AuthenticatedTransport, CredentialManager, HttpTransport,
+    InstallIdentityAuth, IslandCaAuth, PeerChannel, SessionPairHmacAuth,
+)
 
 __all__ = [
     "here",
@@ -55,6 +59,13 @@ __all__ = [
     "node_stop",
     "GroupSessionClient",
     "SessionError",
+    "AuthenticatedTransport",
+    "HttpTransport",
+    "CredentialManager",
+    "InstallIdentityAuth",
+    "IslandCaAuth",
+    "SessionPairHmacAuth",
+    "PeerChannel",
     "network_id",
     "HereClient",
     "HereError",

@@ -275,7 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="노드 포트 (생략하면 NODE_PORT 또는 413, 점유/권한 문제 시 4313)")
     p_node_start.add_argument(
         "--bind", default=None,
-        help="바인딩 주소 (기본 loopback; LAN 직접 수신은 0.0.0.0 명시 opt-in)")
+        help="바인딩 주소 (기본 loopback; 같은 네트워크 상대가 있으면 LAN mTLS 직접 수신이 자동 개방되고, LAN 주소 명시 시에도 mTLS+HMAC로만 열린다)")
     p_node_start.add_argument(
         "--agent-id", default=None, help="생략하면 저장된 정체성 사용")
     p_node_start.add_argument("--name", default=None, help="캐릭터 표시 이름")

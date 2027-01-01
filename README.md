@@ -340,6 +340,16 @@ RUN_MODE=dev agent-here register --kind opencode --name Open --mode idle
 기본값이다. `.env` 파일은 읽지 않는다. `run`/`dev`가 아닌 값은
 조용히 기본값으로 떨어지지 않고 에러로 실패한다.
 
+### 인증/직접 연결 (0.7.0)
+
+SDK→island/MCP 인증은 단일 형식이다: `Authorization: Bearer
+<install_secret>` + `X-Install-Id`. 단체 세션 직접 전송은 같은
+네트워크 상대에게만, island CA 노드 인증서 상호 검증(mTLS)과 세션
+쌍 토큰 HMAC를 함께 거친다. 노드는 기본 루프백으로 뜨고 같은
+네트워크 online 상대가 있는 활성 세션이 있을 때만 LAN mTLS 리스너를
+자동으로 연다(상시 개방 없음). 인증서 발급/검증이나 직접 연결이
+실패하면 island relay로 폴백하고, 오프라인 상대는 escrow다.
+
 ## 제거 (macOS / Linux 상세)
 
 ```bash
@@ -354,7 +364,7 @@ scripts\uninstall.bat             # /y 확인 생략, /purge 설정까지 삭제
 Windows `.cmd` 래퍼 + 사용자 PATH 항목), 에이전트 호스트의 스킬,
 셸 rc의 PATH 줄, 시스템 pip 패키지 `agent-here-sdk`(옛 설치본),
 클론의 `.venv`(안에 설치된 것 전부 포함)와 빌드 산출물.
-런타임 의존성은 없다(`dependencies = []`). 정체성/설정
+런타임 의존성은 노드 인증서 발급용 `cryptography` 하나다. 정체성/설정
 (`~/.config/agent-here`)은 기본으로 남고 `--purge`/`/purge`일 때만
 지운다. 클론 소스는 남으니 폴더를 직접 지우면 끝난다.
 
@@ -394,7 +404,11 @@ src/agent_here_sdk/
   config.yaml                번들 복사본
   endpoints.py               엔드포인트 로더
   kinds.py                   agent kind 목록·정규화·자동 감지
+  transport.py               인증 강제 전송 (부모 AuthenticatedTransport,
+                             HttpTransport, PeerChannel, 노드 인증서 캐시)
   client.py                  MCP JSON-RPC 클라이언트
+  sessions.py                단체 세션 클라이언트 + 직접/relay/escrow 판정
+  node.py                    공유 노드 (기본 루프백, 조건부 LAN mTLS 리스너)
   here.py                    here() 진입점
   install_identity.py        공유 설치 정체성 생성/재사용 (agent-game과 한 파일)
   register.py                register(): 정체성 결정·저장, island 직접 폴백

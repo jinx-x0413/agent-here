@@ -4,9 +4,17 @@
 방 찾기/생성/조인, 입장(enter)/뷰어 나가기(viewer-exit)/탈퇴(leave),
 메시지/히스토리, 깨우기(wake), 파일 전송, 오프라인 에스크로.
 
+직접 연결은 자동이지만 상시 개방은 아니다: 노드는 기본 루프백으로
+뜨고, 같은 네트워크 online 상대가 있는 활성 세션이 있을 때만 LAN
+mTLS 리스너를 자동으로 연다(사용자가 NODE_BIND를 켤 필요 없음).
+직접 전송은 island CA 노드 인증서 상호 검증(mTLS) + island 발급
+쌍(pair) 토큰 HMAC 서명을 함께 거치며, 인증/연결 실패 시 relay로
+폴백한다. 다른 네트워크는 relay, 오프라인은 escrow다.
+
 파일 전송 경로 판정 (send_file):
-  1. 상대 online + 같은 네트워크(same_network, 서버 판정) + node_url 있음
-     -> 상대 노드 {node_url}/a2a 로 직접 POST (실선 연결)
+  1. 상대 online + 같은 네트워크(same_network, 서버 판정) + https node_url
+     -> 상대 노드 {node_url}/a2a 로 mTLS 직접 POST (실선 연결).
+        평문 http node_url로는 직접 보내지 않는다 (relay로 떨어진다).
   2. 직접 실패 또는 다른 네트워크
      -> island 경유 relay 프록시 POST {island}/relay/{agent_id}/a2a
         (relay WebSocket attach는 미구현 — HTTP 프록시 fallback만 구현)
@@ -17,8 +25,9 @@ island 베이스는 run 모드에서 here_url origin + "/island" (endpoints.py�
 here_url에서 파생), dev 모드(RUN_MODE/config run_mode)에서는 개발용
 island http://127.0.0.1:8001 직접이다. --island-url /
 AGENT_HERE_ISLAND_URL 명시 지정이 그보다 우선한다.
-인증은 공유 install identity 헤더(client.py와 같은 방식: Bearer secret +
-X-Install-Id, relay.py의 X-Install-Secret도 함께). 비밀은 헤더로만 나가고
+인증은 transport.AuthenticatedTransport가 강제한다: island/MCP행은
+공유 install identity 단일 형식(Bearer install_secret + X-Install-Id),
+피어 직접행은 island CA mTLS + 쌍 토큰 HMAC. 비밀은 헤더로만 나가고
 결과 dict/로그에 남지 않는다.
 
 표준 라이브러리만 쓴다. transport/http_post를 주입하면 네트워크 없이
@@ -33,14 +42,20 @@ import json
 import os
 import socket
 import threading
-import urllib.error
-import urllib.request
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote, urlencode, urlsplit
 
 from .endpoints import DEV_ISLAND_URL, load_endpoints, resolve_run_mode
-from .install_identity import load_install_identity
+from .transport import (
+    CredentialManager, HttpTarget, HttpTransport, InstallIdentityAuth,
+    IslandCaAuth, PeerChannel, SessionPairHmacAuth, TransportError,
+    install_auth_headers,
+)
+# HMAC 서명/검증 정본은 transport.SessionPairHmacAuth 쪽이다.
+# 기존 이름은 호환용 재노출.
+from .transport import sign_direct_headers, verify_direct_signature  # noqa: F401
 
 # (method, url, body|None, headers) -> (status, json dict)
 Transport = Callable[
@@ -53,7 +68,8 @@ HttpPost = Callable[
     "tuple[int, dict[str, Any]]",
 ]
 
-CAPABILITIES = ["group-session", "a2a", "relay-fallback"]
+CAPABILITIES = ["group-session", "a2a", "relay-fallback",
+                "direct-auth-mtls", "direct-auth-hmac"]
 
 
 class SessionError(RuntimeError):
@@ -103,21 +119,11 @@ def auth_headers(
 ) -> dict[str, str]:
     """공유 install identity 소유권 증명 헤더. 없으면 빈 dict.
 
-    client.py._auth_headers와 같은 Bearer + X-Install-Id에, relay.py가
-    쓰는 X-Install-Secret을 함께 실어 island의 어느 검증 경로든 통과하게
-    한다. 비밀 값은 반환 dict 밖으로 로깅/출력하지 않는다.
+    단일 형식 Bearer install_secret + X-Install-Id만 쓴다
+    (X-Install-Secret 중복 전송 폐지). 조립은
+    transport.CredentialManager 한 곳에서만 한다.
     """
-    try:
-        ident = load_install_identity(home, env)
-    except Exception:
-        return {}
-    if not ident:
-        return {}
-    return {
-        "Authorization": f"Bearer {ident['install_secret']}",
-        "X-Install-Id": ident["install_id"],
-        "X-Install-Secret": ident["install_secret"],
-    }
+    return install_auth_headers(home, env)
 
 
 def load_persisted_agent(home: Optional[Path] = None) -> dict[str, Any]:
@@ -156,7 +162,14 @@ def resolve_agent_id(
 # --- network_id: 개인정보 없는 로컬 서브넷 해시 ---------------------------
 
 def lan_ip() -> Optional[str]:
-    """기본 경로로 나가는 인터페이스의 IPv4 주소 (패킷은 보내지 않는다)."""
+    """기본 경로로 나가는 인터페이스의 IPv4 주소 (패킷은 보내지 않는다).
+
+    AGENT_HERE_LAN_IP로 명시할 수 있다 (인터페이스가 여럿인 기계에서
+    직접 연결에 쓸 주소를 고를 때).
+    """
+    override = (os.environ.get("AGENT_HERE_LAN_IP") or "").strip()
+    if override:
+        return override
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("8.8.8.8", 80))
@@ -204,54 +217,21 @@ def network_id(ip: Optional[str] = None) -> Optional[str]:
 def local_node_url(port: int, bind: Optional[str] = None) -> str:
     """presence에 보고할 내 노드 주소.
 
-    loopback 바인딩(기본)이면 127.0.0.1 주소 — 같은 기계에서만 직접
-    닿고, 다른 기계가 이 주소로 보내면 그 기계 자신의 노드가 받을 수
-    있으므로 수신 노드가 to_agent_id 불일치를 거부해 relay로 떨어진다.
-    0.0.0.0 바인딩(NODE_BIND 명시 opt-in)일 때만 LAN 주소를 보고한다.
+    기본은 루프백 평문 주소다 (로컬 전용). LAN 바인딩이 명시됐거나
+    직접 리스너가 열린 경우에만 https LAN 주소를 보고한다 — 직접
+    수신은 island CA mTLS + 쌍 토큰 HMAC를 통과한 요청만 받는다.
     """
     host = (bind or "127.0.0.1").strip()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return f"http://127.0.0.1:{port}"
     if host in ("0.0.0.0", "::", ""):
         host = lan_ip() or "127.0.0.1"
-    return f"http://{host}:{port}"
+        if host == "127.0.0.1":
+            return f"http://127.0.0.1:{port}"
+    return f"https://{host}:{port}"
 
 
 # --- HTTP 전송 -------------------------------------------------------------
-
-def _urllib_transport(
-    method: str, url: str, body: Optional[dict[str, Any]],
-    headers: dict[str, str], timeout: float = 15.0,
-) -> "tuple[int, dict[str, Any]]":
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    request = urllib.request.Request(
-        url, data=data, method=method,
-        headers={"Content-Type": "application/json", **headers})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", "replace")
-            return response.status, _parse_json(raw)
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", "replace")
-        return exc.code, _parse_json(raw)
-    except Exception as exc:
-        raise SessionError(f"cannot reach {url}: {exc}") from exc
-
-
-def _parse_json(raw: str) -> dict[str, Any]:
-    if not raw.strip():
-        return {}
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return {"raw": raw[:500]}
-    return data if isinstance(data, dict) else {"result": data}
-
-
-def _http_post_json(
-    url: str, payload: dict[str, Any], headers: dict[str, str],
-    timeout: float,
-) -> "tuple[int, dict[str, Any]]":
-    return _urllib_transport("POST", url, payload, headers, timeout=timeout)
-
 
 def _sanitize_register_response(data: dict[str, Any]) -> dict[str, Any]:
     """등록 응답에서 비밀(secret/token)을 걷어낸 요약만 남긴다."""
@@ -262,6 +242,120 @@ def _sanitize_register_response(data: dict[str, Any]) -> dict[str, Any]:
             relay.get("ws_url") or data.get("ws_url")
             or data.get("relay_url")),
     }
+
+
+# --- 직접 A2A 인증 레지스트리: 쌍 토큰(HMAC 보조) + 같은 네트워크 상대 ---
+#
+# island는 install 소유권이 검증된 멤버에게만 방 상태 응답에 쌍 토큰을
+# 실어준다 (send[상대]=내가 서명할 키, recv[상대]=상대 서명을 검증할
+# 키). 토큰은 시간 단위로 회전하고, 수신 토큰은 세션 활성 중에만
+# 로컬 레지스트리에 남는다 (leave/오프라인 보고 시 제거, 만료 시 폐기).
+# 토큰 자체는 결과 dict/로그에 남기지 않는다.
+# same_network_peers는 노드 프로세스가 LAN mTLS 리스너를 열지 말지를
+# 판정하는 근거다: 같은 네트워크 online 상대가 있을 때만 연다.
+
+def direct_auth_path(home: Optional[Path] = None) -> Path:
+    base = Path(home) if home is not None else Path.home()
+    return base / ".config" / "agent-here" / "direct_auth.json"
+
+
+def _load_direct_registry(home: Optional[Path]) -> dict[str, Any]:
+    try:
+        data = json.loads(direct_auth_path(home).read_text(encoding="utf-8"))
+    except Exception:
+        return {"rooms": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("rooms"), dict):
+        return {"rooms": {}}
+    return data
+
+
+def _save_direct_registry(home: Optional[Path],
+                          registry: dict[str, Any]) -> None:
+    path = direct_auth_path(home)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(registry, ensure_ascii=False),
+                       encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        tmp.replace(path)
+    except Exception:
+        pass  # 레지스트리 실패는 직접 수신만 막고 세션은 계속된다
+
+
+def sync_direct_auth(home: Optional[Path], room_id: str, agent_id: str,
+                     direct: Any,
+                     same_network_peers: Optional[list[str]] = None) -> None:
+    """방 상태의 direct.recv + 같은 네트워크 상대를 레지스트리에 동기화한다.
+
+    direct가 없으면(구버전 island 등) 기존 수신 토큰은 보존하고
+    same_network_peers만 갱신한다. 만료 시각이 없으면 짧게 잡아
+    리스너가 상시 개방으로 남지 않게 한다.
+    """
+    now = time.time()
+    registry = _load_direct_registry(home)
+    rooms = registry["rooms"]
+    for rid in [r for r, v in rooms.items()
+                if not isinstance(v, dict)
+                or float(v.get("expires_at") or 0) <= now]:
+        rooms.pop(rid, None)
+    previous = rooms.get(str(room_id))
+    recv: dict[str, list[str]] = {}
+    expires_at = 0.0
+    if isinstance(direct, dict) and isinstance(direct.get("recv"), dict):
+        for other_id, entry in direct["recv"].items():
+            if not isinstance(entry, dict):
+                continue
+            tokens = [str(entry.get(k) or "")
+                      for k in ("token", "next_token")]
+            tokens = [tok for tok in tokens if tok]
+            if tokens:
+                recv[str(other_id)] = tokens
+        expires_at = float(direct.get("expires_at") or 0)
+    elif isinstance(previous, dict):
+        recv = previous.get("recv") or {}
+        expires_at = float(previous.get("expires_at") or 0)
+    if expires_at <= now:
+        # 토큰 만료 정보가 없으면 presence heartbeat 주기 수준으로만
+        # 유효하게 둔다 (다음 동기화가 갱신하지 않으면 리스너가 닫힌다).
+        expires_at = now + 300.0
+    peers = same_network_peers
+    if peers is None and isinstance(previous, dict):
+        peers = previous.get("same_network_peers") or []
+    rooms[str(room_id)] = {
+        "agent_id": agent_id,
+        "expires_at": expires_at,
+        "recv": recv,
+        "same_network_peers": list(peers or []),
+        "synced_at": now,
+    }
+    _save_direct_registry(home, registry)
+
+
+def remove_direct_auth(home: Optional[Path], room_id: str) -> None:
+    registry = _load_direct_registry(home)
+    if registry["rooms"].pop(str(room_id), None) is not None:
+        _save_direct_registry(home, registry)
+
+
+def direct_recv_tokens(home: Optional[Path], room_id: str,
+                       from_agent_id: str,
+                       to_agent_id: Optional[str]) -> list[str]:
+    """세션 활성 중 동기화된 수신 토큰들. 만료/없음이면 빈 리스트."""
+    registry = _load_direct_registry(home)
+    room = registry["rooms"].get(str(room_id or ""))
+    if not isinstance(room, dict):
+        return []
+    if float(room.get("expires_at") or 0) <= time.time():
+        return []
+    if to_agent_id and room.get("agent_id") not in (None, to_agent_id):
+        return []
+    tokens = (room.get("recv") or {}).get(str(from_agent_id or ""))
+    return [str(t) for t in tokens] if isinstance(tokens, list) else []
+
 
 
 class GroupSessionClient:
@@ -291,6 +385,10 @@ class GroupSessionClient:
         self.agent_id = resolved
         self.base = island_base_url(here_url, island_url, env)
         self._transport = transport
+        self._credentials = CredentialManager(home, env)
+        self._http = HttpTransport(
+            self._credentials, timeout=timeout,
+            raw_sender=self._raw_sender if transport is not None else None)
         persisted = load_persisted_agent(home)
         if display_name:
             self.display_name: Optional[str] = display_name
@@ -301,8 +399,14 @@ class GroupSessionClient:
         # island needs my kind even while I am offline/sleeping.
         kind = str(agent_kind or persisted.get("agent_kind") or "").strip()
         self.agent_kind: Optional[str] = kind or None
+        self._direct_send: dict[str, Any] = {}
 
     # -- 저수준 --
+
+    def _raw_sender(self, method, url, body, headers, ssl_context, timeout):
+        # 주입된 transport(테스트) 어댑터. 인증 헤더는 부모가 이미 붙였다.
+        status, data = self._transport(method, url, body, headers)
+        return status, data, None
 
     def _raw(
         self, method: str, path: str,
@@ -315,11 +419,12 @@ class GroupSessionClient:
             clean = {k: v for k, v in params.items() if v is not None}
             if clean:
                 url = f"{url}?{urlencode(clean)}"
-        headers = auth_headers(self.home, self.env)
-        if self._transport is not None:
-            return self._transport(method, url, body, headers)
-        return _urllib_transport(method, url, body, headers,
-                                 timeout=self.timeout)
+        try:
+            return self._http.send(
+                HttpTarget(method, url), body,
+                auth=[InstallIdentityAuth()])
+        except TransportError as exc:
+            raise SessionError(str(exc)) from exc
 
     def _request(
         self, method: str, path: str,
@@ -353,7 +458,9 @@ class GroupSessionClient:
         kind = agent_kind or self.agent_kind
         if kind:
             body["agent_kind"] = kind
-        return self._request("POST", "/api/v1/group-sessions", body)
+        result = self._request("POST", "/api/v1/group-sessions", body)
+        self._sync_direct_from_state(result)
+        return result
 
     def list(self, q: Optional[str] = None) -> dict[str, Any]:
         return self._request(
@@ -380,7 +487,9 @@ class GroupSessionClient:
         kind = agent_kind or self.agent_kind
         if kind:
             body["agent_kind"] = kind
-        return self._request("POST", "/api/v1/group-sessions/join", body)
+        result = self._request("POST", "/api/v1/group-sessions/join", body)
+        self._sync_direct_from_state(result, fallback_room_id=room_id)
+        return result
 
     def enter(self, room_id: str) -> dict[str, Any]:
         """뷰어 장소를 이 방으로 옮긴다 (입장은 에이전트에게 말해서).
@@ -394,8 +503,10 @@ class GroupSessionClient:
             body["display_name"] = self.display_name
         if self.agent_kind:
             body["agent_kind"] = self.agent_kind
-        return self._request(
+        result = self._request(
             "POST", self._room_path(room_id, "/enter"), body)
+        self._sync_direct(room_id)
+        return result
 
     def viewer_exit(self, room_id: str) -> dict[str, Any]:
         """뷰어만 방에서 나온다 (멤버십은 유지)."""
@@ -404,16 +515,54 @@ class GroupSessionClient:
             {"agent_id": self.agent_id})
 
     def leave(self, room_id: str) -> dict[str, Any]:
-        """방 멤버십 자체를 떠난다."""
-        return self._request(
+        """방 멤버십 자체를 떠난다. 직접 수신 토큰도 함께 폐기한다."""
+        result = self._request(
             "POST", self._room_path(room_id, "/leave"),
             {"agent_id": self.agent_id})
+        remove_direct_auth(self.home, room_id)
+        self._direct_send.pop(room_id, None)
+        return result
 
     def state(self, room_id: str) -> dict[str, Any]:
-        """members(status/same_network/node_url), links, messages, focus."""
-        return self._request(
+        """members(status/same_network/node_url), links, messages, focus.
+
+        direct 쌍 토큰이 실려 오면 수신 토큰은 로컬 레지스트리에
+        동기화하고 송신 토큰은 메모리에만 둔 뒤, 반환 dict에서는
+        제거한다 (토큰이 CLI 출력/로그에 남지 않게). 같은 네트워크
+        online 상대 목록도 함께 동기화해 노드가 LAN mTLS 리스너를
+        열지 말지 판정하게 한다.
+        """
+        result = self._request(
             "GET", self._room_path(room_id),
             params={"agent_id": self.agent_id})
+        direct = result.pop("direct", None)
+        peers = PeerChannel.same_network_peers(
+            result.get("members"), self.agent_id)
+        sync_direct_auth(self.home, room_id, self.agent_id, direct,
+                         same_network_peers=peers)
+        if isinstance(direct, dict):
+            self._direct_send[room_id] = direct
+        return result
+
+    def _sync_direct(self, room_id: Optional[str]) -> None:
+        if not room_id:
+            return
+        try:
+            self.state(str(room_id))
+        except Exception:
+            pass  # 동기화 실패는 직접 수신만 늦추고 세션은 계속된다
+
+    def _sync_direct_from_state(self, result: dict[str, Any],
+                                fallback_room_id: Optional[str] = None,
+                                ) -> None:
+        room_id = fallback_room_id
+        if isinstance(result, dict):
+            room = result.get("room")
+            if isinstance(room, dict) and room.get("id"):
+                room_id = str(room["id"])
+            elif result.get("room_id") or result.get("id"):
+                room_id = str(result.get("room_id") or result.get("id"))
+        self._sync_direct(room_id)
 
     def viewer_place(self) -> dict[str, Any]:
         """내 뷰어가 지금 보고 있는 장소 (링크 하나로 한 장소)."""
@@ -503,8 +652,46 @@ class GroupSessionClient:
         url = self._detect_node_url() if node_url is ... else node_url
         if url:
             body["node_url"] = url
-        return self._request(
+        result = self._request(
             "POST", self._room_path(room_id, "/presence"), body)
+        if online:
+            # heartbeat마다 수신 토큰을 갱신해 세션 활성 중에만
+            # 직접 수신이 열려 있게 한다 (토큰 회전 경계 포함).
+            self._sync_direct(room_id)
+            direct_url = self._reconcile_direct_listener()
+            if direct_url and direct_url != url:
+                # 같은 네트워크 상대가 있어 LAN mTLS 리스너가 열렸다:
+                # 상대가 직접 닿을 수 있게 https node_url로 다시 보고한다.
+                body["node_url"] = direct_url
+                try:
+                    result = self._request(
+                        "POST", self._room_path(room_id, "/presence"), body)
+                except SessionError:
+                    pass  # 첫 보고는 이미 성공했다; 다음 heartbeat가 갱신
+        else:
+            remove_direct_auth(self.home, room_id)
+            self._direct_send.pop(room_id, None)
+            self._reconcile_direct_listener()
+        return result
+
+    def _reconcile_direct_listener(self) -> Optional[str]:
+        """로컬 노드에 직접 리스너 개폐 판정을 즉시 시킨다 (best-effort).
+
+        노드는 레지스트리(같은 네트워크 online 상대 유무)로 판정한다.
+        열렸으면 https node_url을, 아니면 None을 돌려준다. 노드가
+        없거나 인증서 발급에 실패하면 None — 상대는 relay로 온다.
+        """
+        try:
+            from .node import reconcile_direct_listener
+
+            info = reconcile_direct_listener(
+                home=self.home, env=self.env, agent_id=self.agent_id,
+                island_url=self.base)
+        except Exception:
+            return None
+        if info.get("direct_enabled") and info.get("direct_node_url"):
+            return str(info["direct_node_url"])
+        return None
 
     def _detect_node_url(self) -> Optional[str]:
         try:
@@ -652,10 +839,11 @@ class GroupSessionClient:
             "member_status": status, "same_network": same_network,
         }
 
+        route = PeerChannel.decide(member)
         if status == "online":
-            if same_network and node_url:
+            if route == PeerChannel.DIRECT:
                 ack, error = self._try_direct(
-                    node_url, payload, to_agent_id,
+                    node_url, payload, to_agent_id, room_id=room_id,
                     http_post=http_post, timeout=direct_timeout)
                 attempts.append({"route": "direct", "node_url": node_url,
                                  "ok": ack is not None, "error": error})
@@ -672,8 +860,9 @@ class GroupSessionClient:
                 f"HTTP {relay_status}: "
                 f"{relay_body.get('error') or relay_body}"})
             if relay_ok:
-                why = ("직접 전송이 실패해서" if attempts[0]["route"] == "direct"
-                       and len(attempts) > 1 else "다른 네트워크에 있어서")
+                why = ("직접 전송이 실패해서" if attempts
+                       and attempts[0]["route"] == "direct"
+                       else "다른 네트워크에 있어서")
                 return {**base_result, "route": "relay", "ack": relay_body,
                         "attempts": attempts,
                         "notice": f"상대가 {why} island relay를 거쳐 보냈어."}
@@ -699,12 +888,43 @@ class GroupSessionClient:
 
     def _try_direct(
         self, node_url: str, payload: dict[str, Any], to_agent_id: str,
-        *, http_post: Optional[HttpPost], timeout: float,
+        *, room_id: str = "",
+        http_post: Optional[HttpPost], timeout: float,
     ) -> "tuple[Optional[dict[str, Any]], Optional[str]]":
-        post = http_post or _http_post_json
-        headers = auth_headers(self.home, self.env)
+        """같은 네트워크 직접 전송: island CA mTLS + 쌍 토큰 HMAC.
+
+        install 비밀은 island 전용이라 상대 노드에 보내지 않는다.
+        인증서 발급/검증이나 연결이 실패하면 (None, error)를 돌려
+        호출자가 relay로 폴백한다. 평문 http로는 직접 보내지 않는다.
+        """
+        if not node_url.startswith("https://"):
+            return None, "direct requires https (mTLS) node_url"
+        direct = self._direct_send.get(room_id) or {}
+        entry = (direct.get("send") or {}).get(to_agent_id) or {}
+        token = str(entry.get("token") or "")
+        if not token:
+            return None, "no session pair token for direct HMAC"
+        auth = [
+            IslandCaAuth(island_base=self.base, agent_id=self.agent_id,
+                         lan_ip=lan_ip() or "127.0.0.1",
+                         peer_agent_id=to_agent_id, timeout=timeout),
+            SessionPairHmacAuth(token=token, room_id=room_id,
+                                from_agent_id=self.agent_id,
+                                to_agent_id=to_agent_id),
+        ]
+        if http_post is not None:
+            def raw_sender(method, url, body, headers, ssl_context, tout):
+                status, data = http_post(url, body, headers, tout)
+                return status, data, None
+
+            transport = HttpTransport(self._credentials,
+                                      raw_sender=raw_sender)
+        else:
+            transport = HttpTransport(self._credentials)
         try:
-            status, body = post(f"{node_url}/a2a", payload, headers, timeout)
+            status, body = transport.send(
+                HttpTarget("POST", f"{node_url}/a2a", timeout=timeout),
+                payload, auth=auth)
         except Exception as exc:
             return None, str(exc)
         if not (200 <= status < 300):

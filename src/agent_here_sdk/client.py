@@ -1,12 +1,13 @@
 """agent here MCP 클라이언트 — JSON-RPC tools/call을 보낸다.
 
-표준 라이브러리(urllib)만 쓴다. 전송 함수를 주입할 수 있어서
-네트워크 없이 테스트할 수 있다.
+전송은 transport.HttpTransport(부모 AuthenticatedTransport)를 탄다:
+인증(InstallIdentityAuth 단일 형식: Bearer install_secret +
+X-Install-Id)은 부모가 강제하고, 이 파일은 헤더를 직접 만들지 않는다.
+전송 함수를 주입할 수 있어서 네트워크 없이 테스트할 수 있다.
 """
 from __future__ import annotations
 
 import json
-import urllib.request
 from typing import Any, Callable, Optional
 
 from .endpoints import Endpoints, load_endpoints
@@ -16,6 +17,10 @@ from .kinds import (
     normalize_kind,
     normalize_reaction,
     normalize_target,
+)
+from .transport import (
+    HttpTarget, HttpTransport, InstallIdentityAuth, TransportError,
+    install_auth_headers,
 )
 
 Transport = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -41,37 +46,8 @@ class HereUnreachableError(HereError):
 
 
 def _auth_headers() -> dict[str, str]:
-    """Ownership proof for AUTH_MODE=oauth here-mcp servers.
-
-    The shared install identity secret rides as a Bearer token with
-    X-Install-Id; island verifies it via /oauth/introspect (legacy
-    path). No identity yet -> no headers (server legacy policy decides).
-    The secret is never logged or returned.
-    """
-    try:
-        from .install_identity import load_install_identity
-
-        ident = load_install_identity()
-    except Exception:
-        return {}
-    if not ident:
-        return {}
-    return {
-        "Authorization": f"Bearer {ident['install_secret']}",
-        "X-Install-Id": ident["install_id"],
-    }
-
-
-def _urllib_transport(url: str, payload: dict[str, Any],
-                      headers: Optional[dict[str, str]] = None) -> dict[str, Any]:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **(headers or {})},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        return json.loads(response.read().decode("utf-8"))
+    """단일 인증 형식 헤더 (조립은 transport.CredentialManager 소유)."""
+    return install_auth_headers()
 
 
 class HereClient:
@@ -81,8 +57,22 @@ class HereClient:
         transport: Optional[Transport] = None,
     ) -> None:
         self.endpoints = endpoints or load_endpoints()
-        self._transport = transport or _urllib_transport
+        self._injected = transport
+        self._http = HttpTransport(timeout=15.0, raw_sender=self._raw_sender)
         self._next_id = 1
+
+    def _raw_sender(self, method, url, body, headers, ssl_context, timeout):
+        if self._injected is None:
+            from .transport import _default_raw_sender
+
+            return _default_raw_sender(
+                method, url, body, headers, ssl_context, timeout)
+        try:
+            response = self._injected(url, body, headers)
+        except TypeError:
+            # Injected 2-arg transports (tests) keep working.
+            response = self._injected(url, body)
+        return 200, response, None
 
     def call_tool(self, name: str, arguments: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         payload = {
@@ -93,13 +83,13 @@ class HereClient:
         }
         self._next_id += 1
         try:
-            headers = _auth_headers()
-            try:
-                response = self._transport(
-                    self.endpoints.here_url, payload, headers)
-            except TypeError:
-                # Injected 2-arg transports (tests) keep working.
-                response = self._transport(self.endpoints.here_url, payload)
+            _status, response = self._http.send(
+                HttpTarget("POST", self.endpoints.here_url),
+                payload, auth=[InstallIdentityAuth()])
+        except TransportError as exc:
+            raise HereUnreachableError(
+                f"cannot reach agent here MCP at {self.endpoints.here_url}: {exc}"
+            ) from exc
         except Exception as exc:
             raise HereUnreachableError(
                 f"cannot reach agent here MCP at {self.endpoints.here_url}: {exc}"

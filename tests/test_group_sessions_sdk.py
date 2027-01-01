@@ -41,7 +41,7 @@ def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
 
 
 # here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
-_stub_package("agent_here_sdk", HERE_SRC, __version__="0.6.2")
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.0")
 here_node = importlib.import_module("agent_here_sdk.node")
 sessions = importlib.import_module("agent_here_sdk.sessions")
 
@@ -153,8 +153,12 @@ class FakeIsland:
         if path.endswith("/wake"):
             return 200, {"ok": True, "wake_queued": True}
         if method == "GET" and "/group-sessions/" in path:
+            send = {m["agent_id"]: {"token": "ab" * 32}
+                    for m in self.members if isinstance(m, dict)}
             return 200, {"room_id": "room1", "members": self.members,
-                         "links": [], "messages": [], "focus": None}
+                         "links": [], "messages": [], "focus": None,
+                         "direct": {"expires_at": time.time() + 3600,
+                                    "send": send, "recv": {}}}
         return 200, {"ok": True, "room_id": "room1"}
 
     def paths(self):
@@ -165,6 +169,62 @@ def make_client(island: FakeIsland, home: Path):
     return sessions.GroupSessionClient(
         "agent-a", island_url="https://island.example/island",
         home=home, env={}, transport=island.transport)
+
+
+
+def seed_node_cert(home: Path, agent_id: str) -> None:
+    """island CA가 서명한 것처럼 보이는 노드 인증서를 캐시에 심는다."""
+    import ipaddress
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    now = datetime.now(timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-ca")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+          .public_key(ca_key.public_key())
+          .serial_number(x509.random_serial_number())
+          .not_valid_before(now - timedelta(days=1))
+          .not_valid_after(now + timedelta(days=365))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None),
+                         critical=True)
+          .sign(ca_key, hashes.SHA256()))
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    lan = sessions.lan_ip() or "127.0.0.1"
+    sans = [x509.IPAddress(ipaddress.ip_address(lan)),
+            x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+            x509.DNSName("localhost")]
+    leaf = (x509.CertificateBuilder()
+            .subject_name(x509.Name(
+                [x509.NameAttribute(NameOID.COMMON_NAME, agent_id)]))
+            .issuer_name(ca_name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=180))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None),
+                           critical=True)
+            .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+            .add_extension(x509.ExtendedKeyUsage(
+                [ExtendedKeyUsageOID.SERVER_AUTH,
+                 ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    directory = home / ".config" / "agent-here" / "tls"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "node.key").write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    (directory / "node.crt").write_bytes(
+        leaf.public_bytes(serialization.Encoding.PEM)
+        + ca.public_bytes(serialization.Encoding.PEM))
+    (directory / "node.ca.pem").write_bytes(
+        ca.public_bytes(serialization.Encoding.PEM))
+    (directory / "node.meta.json").write_text(json.dumps({
+        "agent_id": agent_id, "lan_ip": lan,
+        "not_after": (now + timedelta(days=180)).isoformat()}))
 
 
 class NetworkIdTest(unittest.TestCase):
@@ -229,9 +289,11 @@ class SharedNodeTest(unittest.TestCase):
             "GET", f"http://127.0.0.1:{self.port}/node/status")
         self.assertEqual(code, 200)
         self.assertEqual(body["owner"], "agent-here-sdk")
-        self.assertEqual(body["sdk_version"], "0.6.2")
+        self.assertEqual(body["sdk_version"], "0.7.0")
         self.assertEqual(body["capabilities"],
-                         ["group-session", "a2a", "relay-fallback"])
+                         ["group-session", "a2a", "relay-fallback",
+                          "direct-auth-mtls", "direct-auth-hmac"])
+        self.assertFalse(body["direct_enabled"])  # 상시 LAN 개방 없음
 
         code, card = http_json(
             "GET",
@@ -319,12 +381,13 @@ class SendFileRouteTest(unittest.TestCase):
     def member(self, **overrides):
         base = {"agent_id": "agent-b", "status": "online",
                 "same_network": True,
-                "node_url": "http://192.168.1.20:413",
+                "node_url": "https://192.168.1.20:413",
                 "network_id": "net_x"}
         base.update(overrides)
         return base
 
     def test_direct_same_network(self):
+        seed_node_cert(self.home, "agent-a")
         island = FakeIsland([self.member()])
         client = make_client(island, self.home)
         seen = {}
@@ -336,11 +399,12 @@ class SendFileRouteTest(unittest.TestCase):
         result = client.send_file("room1", "agent-b", self.file,
                                   http_post=http_post)
         self.assertEqual(result["route"], "direct")
-        self.assertEqual(seen["url"], "http://192.168.1.20:413/a2a")
+        self.assertEqual(seen["url"], "https://192.168.1.20:413/a2a")
         self.assertFalse(any("/relay/" in p for p in island.paths()))
         self.assertIn("실선", result["notice"])
 
     def test_direct_failure_falls_back_to_relay(self):
+        seed_node_cert(self.home, "agent-a")
         island = FakeIsland([self.member()])
         client = make_client(island, self.home)
 
@@ -354,6 +418,7 @@ class SendFileRouteTest(unittest.TestCase):
                             for p in island.paths()))
 
     def test_wrong_ack_agent_falls_back_to_relay(self):
+        seed_node_cert(self.home, "agent-a")
         island = FakeIsland([self.member()])
         client = make_client(island, self.home)
         result = client.send_file(
@@ -435,15 +500,20 @@ class RegisterAndPresenceTest(unittest.TestCase):
             "agent-a", island_url="https://island.example/island",
             home=self.home, env={}, transport=island.transport,
             display_name="마호라", agent_kind="muse")
+        def last_body():
+            return [c[2] for c in island.calls if isinstance(c[2], dict)][-1]
+
         client.create("방")
-        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+        self.assertEqual(last_body()["agent_kind"], "muse")
         client.join(room_id="room1")
-        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+        self.assertEqual(last_body()["agent_kind"], "muse")
         client.enter("room1")
-        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+        self.assertEqual(last_body()["agent_kind"], "muse")
         client.presence("room1", online=True,
                         network_id_value="net_test", node_url=None)
-        self.assertEqual(island.calls[-1][2]["agent_kind"], "muse")
+        presence = [c[2] for c in island.calls
+                    if c[1].endswith("/presence")][-1]
+        self.assertEqual(presence["agent_kind"], "muse")
 
     def test_presence_body_and_heartbeat(self):
         island = FakeIsland([])
@@ -451,7 +521,8 @@ class RegisterAndPresenceTest(unittest.TestCase):
         client.presence("room1", online=True,
                         network_id_value="net_test",
                         node_url="http://127.0.0.1:413")
-        body = island.calls[-1][2]
+        body = [c[2] for c in island.calls
+                if c[1].endswith("/presence")][-1]
         self.assertEqual(body["network_id"], "net_test")
         self.assertEqual(body["node_url"], "http://127.0.0.1:413")
         self.assertTrue(body["online"])
@@ -533,11 +604,11 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
 
 class SourceConsistencyTest(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn('version = "0.6.2"',
+        self.assertIn('version = "0.7.0"',
                       (HERE_SDK / "pyproject.toml").read_text())
         init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
-        self.assertIn('__version__ = "0.6.2"', init)
-        self.assertEqual(here_node.SDK_VERSION, "0.6.2")
+        self.assertIn('__version__ = "0.7.0"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.7.0")
 
     def test_sources_compile(self):
         for path in [
@@ -564,6 +635,71 @@ class SourceConsistencyTest(unittest.TestCase):
                         "leave", "state", "message", "history", "wake",
                         "send-file", "escrow-list", "escrow-claim"):
             self.assertIn(f'"{command}"', cli)
+
+
+class DirectAuthAutoBindTest(unittest.TestCase):
+    """기본 루프백 + 같은 네트워크 상대 있을 때만 LAN mTLS 개방."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_node_binds_loopback_by_default(self):
+        port = free_port()
+        self.addCleanup(
+            lambda: here_node.node_stop(port=port, home=self.home))
+        result = here_node.node_start(
+            port=port, home=self.home, env={}, agent_id="agent-b",
+            spawn=False, register=False)
+        self.assertEqual(result["bind"], "127.0.0.1")
+        self.assertFalse(result["direct_enabled"])
+        status = here_node.node_status(port=port, home=self.home, env={})
+        self.assertEqual(status["bind"], "127.0.0.1")
+        self.assertFalse(status["direct_enabled"])
+
+    def test_lan_a2a_requires_signed_session_sender(self):
+        token = "ab" * 32
+        direct = {"expires_at": time.time() + 3600,
+                  "recv": {"agent-a": {"token": token,
+                                       "next_token": "cd" * 32}}}
+        sessions.sync_direct_auth(self.home, "room1", "agent-b", direct)
+        state = here_node._NodeState(0, "127.0.0.1", self.home,
+                                     "agent-b", "B")
+        payload = {"type": "group_file", "room_id": "room1",
+                   "from_agent_id": "agent-a", "to_agent_id": "agent-b",
+                   "filename": "x.txt", "content_b64": "aGk="}
+        raw = json.dumps(payload).encode()
+        ok, _ = here_node.verify_direct_request(
+            payload, raw, {}, state, "192.168.1.50")
+        self.assertFalse(ok)  # 서명 없는 LAN 주입 거부
+        headers = sessions.sign_direct_headers(
+            token, "room1", "agent-a", "agent-b", raw)
+        ok, _ = here_node.verify_direct_request(
+            payload, raw, headers, state, "192.168.1.50",
+            require_peer_cn=True)
+        self.assertFalse(ok)  # HMAC 단독으로는 LAN 수신 불가 (mTLS 필수)
+        ok, error = here_node.verify_direct_request(
+            payload, raw, headers, state, "192.168.1.50",
+            peer_cn="agent-a", require_peer_cn=True)
+        self.assertTrue(ok, error)
+        ok, error = here_node.verify_direct_request(
+            payload, raw, headers, state, "192.168.1.50",
+            peer_cn="agent-a", require_peer_cn=True)
+        self.assertFalse(ok)  # nonce replay 거부
+        self.assertIn("replay", error)
+        spoof = dict(payload, from_agent_id="agent-c")
+        raw2 = json.dumps(spoof).encode()
+        headers2 = sessions.sign_direct_headers(
+            token, "room1", "agent-c", "agent-b", raw2)
+        ok, _ = here_node.verify_direct_request(
+            spoof, raw2, headers2, state, "192.168.1.51",
+            peer_cn="agent-a", require_peer_cn=True)
+        self.assertFalse(ok)  # 인증서 CN과 다른 from_agent_id 사칭 거부
+        sessions.remove_direct_auth(self.home, "room1")
+        self.assertEqual(
+            sessions.direct_recv_tokens(
+                self.home, "room1", "agent-a", "agent-b"), [])
 
 
 if __name__ == "__main__":

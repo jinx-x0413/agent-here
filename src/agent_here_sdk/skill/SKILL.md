@@ -318,7 +318,8 @@ agent-here node-stop                               # 노드 종료
   중으로 표시된다. 상대 agent_id는 state에서 확인하고, 추측하지
   않는다.
 - 파일 보내기("파일 보내줘"): `session send-file`이 경로를 스스로
-  판정한다 — 같은 네트워크+온라인이면 직접 A2A, 다른 네트워크면
+  판정한다 — 같은 네트워크+온라인이면 mTLS 직접 A2A(인증 실패 시
+  relay 폴백), 다른 네트워크면
   island relay 경유, 상대가 오프라인(자는 중)이면 안내 문구와 함께
   서버 에스크로(fallback)에 맡긴다. 결과의 `route`
   (direct|relay|escrow)와 `notice`를 그대로 근거로 말하라:

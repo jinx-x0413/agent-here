@@ -15,11 +15,15 @@ stale 경고를 내지 않는다).
   POST /a2a                          단체 메시지/파일 수신 -> 로컬 inbox
   POST /node/touch                   활동 heartbeat (GET도 허용, game 규약)
 
-바인딩은 game 노드 규약대로 기본 loopback이다 (평문 LAN A2A 금지).
-같은 네트워크의 다른 기계에서 직접 받으려면 NODE_BIND=0.0.0.0 으로
-명시적으로 열어야 하고, 그 경우 평문이라는 점을 감수하는 것이다.
-loopback이어도 직접 전송 시도는 안전하다: 수신 노드가 to_agent_id
-불일치를 거부하고, 송신 쪽이 ack의 agent_id를 검증해 relay로 떨어진다.
+바인딩 기본값은 루프백이다 — 상시 LAN 개방은 하지 않는다. 같은
+네트워크 online 상대가 있는 활성 세션이 있을 때만 LAN mTLS 리스너를
+자동으로 열고(사용자가 NODE_BIND를 켤 필요 없음), 그 필요가 사라지면
+닫는다. 다른 네트워크 상대는 relay를 경유한다. LAN 리스너는 island
+CA 노드 인증서 상호 검증(mTLS, 상대 CN=송신자 agent_id)에 더해
+island 발급 세션 쌍 토큰 HMAC 서명까지 통과한 /a2a만 받는다
+(replay 거부). 인증서 발급/검증 실패 시 리스너는 열리지 않고
+상대는 relay로 온다. NODE_BIND를 LAN 주소로 명시하면 그때도 같은
+mTLS+HMAC 리스너로만 연다 (평문 LAN 수신 경로는 없다).
 
 relay: WebSocket attach(/relay/ws)는 미구현이다. relay fallback은
 sessions.py의 HTTP 프록시(POST {island}/relay/{agent_id}/a2a)로 한다.
@@ -35,6 +39,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -55,14 +60,26 @@ from urllib.parse import urlsplit
 try:  # 패키지 __init__이 버전을 먼저 정의한다 (full repo)
     from . import __version__ as SDK_VERSION
 except Exception:  # 부분 작업본/스텁 패키지에서 직접 로드될 때
-    SDK_VERSION = "0.6.2"
+    SDK_VERSION = "0.7.0"
 
-from .sessions import GroupSessionClient, SessionError, local_node_url, network_id, resolve_agent_id
+from .sessions import (
+    GroupSessionClient, SessionError, direct_auth_path, direct_recv_tokens,
+    lan_ip, local_node_url, network_id, resolve_agent_id,
+    verify_direct_signature,
+)
+from .transport import (
+    CertError, CredentialManager, IslandCaAuth, direct_listener_needed,
+)
 
 OWNER = "agent-here-sdk"
-CAPABILITIES = ["group-session", "a2a", "relay-fallback"]
+CAPABILITIES = ["group-session", "a2a", "relay-fallback",
+                "direct-auth-mtls", "direct-auth-hmac"]
+LOOPBACK_BIND = "127.0.0.1"
 FALLBACK_PORT = 4313
 MAX_BODY_BYTES = 32 * 1024 * 1024
+DIRECT_TS_WINDOW_S = 300
+DIRECT_FAIL_LIMIT = 20        # IP당 60초 내 인증 실패 상한
+DIRECT_FAIL_WINDOW_S = 60.0
 
 
 def _default_port(env: Optional[Mapping[str, str]] = None) -> int:
@@ -188,7 +205,9 @@ def probe_node(port: int, timeout: float = 2.0,
             last_error = str(exc)[:160]
     return {"serving": False, "pid": None, "port": port, "scheme": "",
             "shared_node": False, "owner": None, "capabilities": [],
-            "sdk_version": None, "agent_id": None, "error": last_error}
+            "sdk_version": None, "agent_id": None, "bind": None,
+            "node_url": None, "direct_enabled": False,
+            "direct_node_url": None, "error": last_error}
 
 
 def _probe_result(port: int, body: dict[str, Any], scheme: str) -> dict[str, Any]:
@@ -201,6 +220,10 @@ def _probe_result(port: int, body: dict[str, Any], scheme: str) -> dict[str, Any
         "capabilities": capabilities if isinstance(capabilities, list) else [],
         "sdk_version": body.get("sdk_version"),
         "agent_id": body.get("agent_id"),
+        "bind": body.get("bind"),
+        "node_url": body.get("node_url"),
+        "direct_enabled": bool(body.get("direct_enabled")),
+        "direct_node_url": body.get("direct_node_url"),
     }
 
 
@@ -280,19 +303,46 @@ def _is_group_payload(payload: dict[str, Any]) -> bool:
 
 class _NodeState:
     def __init__(self, port: int, bind: str, home: Optional[Path],
-                 agent_id: Optional[str], name: Optional[str]) -> None:
+                 agent_id: Optional[str], name: Optional[str],
+                 env: Optional[Mapping[str, str]] = None,
+                 island_url: Optional[str] = None) -> None:
         self.port = port
         self.bind = bind
         self.home = home
+        self.env = env
         self.agent_id = agent_id
         self.name = name
+        self.island_url = island_url
+        # NODE_BIND/--bind로 LAN을 명시한 경우에만 상시 직접 리스너를
+        # 허용한다. 기본(루프백)에서는 같은 네트워크 상대가 있는
+        # 활성 세션이 있을 때만 자동으로 연다.
+        self.explicit_lan = bind not in (
+            LOOPBACK_BIND, "localhost", "::1", "")
         self.started_at = _now_iso()
         self.started_monotonic = time.monotonic()
         self.last_touch = time.monotonic()
         self._game_app: Any = None
+        self._direct_nonces: dict[str, float] = {}
+        self._direct_fails: dict[str, list[float]] = {}
+        self._direct_lock = threading.RLock()
+        self._direct_server: Optional[ThreadingHTTPServer] = None
+        self.direct_error: Optional[str] = None
+        self.manual_direct_until = 0.0
+        self._watcher_stop = threading.Event()
+
+    @property
+    def direct_enabled(self) -> bool:
+        return self._direct_server is not None
+
+    def direct_node_url(self) -> Optional[str]:
+        if not self.direct_enabled:
+            return None
+        host = lan_ip() or LOOPBACK_BIND
+        return f"https://{host}:{self.port}"
 
     def node_url(self) -> str:
-        return local_node_url(self.port, self.bind)
+        return self.direct_node_url() or local_node_url(
+            self.port, LOOPBACK_BIND)
 
     def status(self) -> dict[str, Any]:
         return {
@@ -302,6 +352,9 @@ class _NodeState:
             "sdk_version": SDK_VERSION,
             "agent_id": self.agent_id, "name": self.name,
             "node_url": self.node_url(), "bind": self.bind,
+            "direct_enabled": self.direct_enabled,
+            "direct_node_url": self.direct_node_url(),
+            "direct_error": self.direct_error,
             "network_id": network_id(),
             "started_at": self.started_at,
             "uptime_s": round(time.monotonic() - self.started_monotonic, 1),
@@ -394,6 +447,88 @@ def _delegate_game_payload(
     return asyncio.run(_call())
 
 
+def _is_loopback_ip(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(str(ip or "")).is_loopback
+    except Exception:
+        return False
+
+
+def verify_direct_request(
+    body: Any, raw: bytes, headers: Mapping[str, str],
+    state: _NodeState, client_ip: str,
+    peer_cn: Optional[str] = None,
+    require_peer_cn: bool = False,
+) -> "tuple[bool, str]":
+    """LAN /a2a 송신자 인증. (ok, error)를 반환한다.
+
+    mTLS 상대 인증서 CN이 송신자 agent_id와 일치하고(require_peer_cn인
+    LAN 리스너에서는 필수), island 발급 쌍 토큰 HMAC 서명까지 통과한
+    요청만 받는다: 헤더의 방/송신자/수신자가 페이로드와 일치하고,
+    세션 활성 중에 동기화된 수신 토큰으로 서명이 검증되고, 시각이
+    윈도우 안이고, nonce가 재사용되지 않아야 한다. HMAC 단독으로는
+    LAN 수신을 열지 않는다. from_agent_id 사칭, 세션 밖 주입,
+    파일 드롭은 여기서 막힌다.
+    """
+    now = time.time()
+    with state._direct_lock:
+        fails = [t for t in state._direct_fails.get(client_ip, [])
+                 if now - t <= DIRECT_FAIL_WINDOW_S]
+        state._direct_fails[client_ip] = fails
+        if len(fails) >= DIRECT_FAIL_LIMIT:
+            return False, "too many direct auth failures"
+
+    def fail(reason: str) -> "tuple[bool, str]":
+        with state._direct_lock:
+            state._direct_fails.setdefault(client_ip, []).append(now)
+        return False, reason
+
+    lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+    room_id = lowered.get("x-direct-room", "")
+    from_agent = lowered.get("x-direct-from", "")
+    to_agent = lowered.get("x-direct-to", "")
+    ts = lowered.get("x-direct-timestamp", "")
+    nonce = lowered.get("x-direct-nonce", "")
+    signature = lowered.get("x-direct-signature", "")
+    if not all([room_id, from_agent, to_agent, ts, nonce, signature]):
+        return fail("direct auth headers required")
+    if require_peer_cn and not peer_cn:
+        return fail("direct mTLS client certificate required")
+    if peer_cn and peer_cn != from_agent[:64]:
+        return fail("direct peer certificate CN mismatch")
+    if state.agent_id and to_agent != state.agent_id:
+        return fail("direct auth recipient mismatch")
+    payload = _unwrap_payload(body) if isinstance(body, dict) else {}
+    if str(payload.get("room_id") or payload.get("session_id") or "") != room_id:
+        return fail("direct auth room mismatch")
+    if str(payload.get("from_agent_id") or "") != from_agent:
+        return fail("direct auth sender mismatch")
+    if str(payload.get("to_agent_id") or "") != to_agent:
+        return fail("direct auth recipient mismatch")
+    try:
+        if abs(now - float(ts)) > DIRECT_TS_WINDOW_S:
+            return fail("direct auth timestamp outside window")
+    except ValueError:
+        return fail("direct auth timestamp invalid")
+    tokens = direct_recv_tokens(state.home, room_id, from_agent, to_agent)
+    if not tokens:
+        return fail("no active session direct token for sender")
+    if not any(verify_direct_signature(
+            token, room_id, from_agent, to_agent, ts, nonce, raw, signature)
+            for token in tokens):
+        return fail("direct auth signature invalid")
+    with state._direct_lock:
+        state._direct_nonces = {
+            n: t for n, t in state._direct_nonces.items()
+            if now - t <= DIRECT_TS_WINDOW_S * 2}
+        nonce_key = f"{room_id}|{from_agent}|{nonce}"
+        if nonce_key in state._direct_nonces:
+            return fail("direct auth nonce replay")
+        state._direct_nonces[nonce_key] = now
+    return True, ""
+
+
+
 def handle_a2a(
     body: Any, state: _NodeState,
     raw: bytes = b"", headers: Optional[Mapping[str, str]] = None,
@@ -484,11 +619,24 @@ def _receive_file(payload: dict[str, Any],
 
 # --- HTTP 서버 -------------------------------------------------------------
 
-def make_server(port: int, bind: str = "127.0.0.1",
+def make_server(port: int, bind: str = LOOPBACK_BIND,
                 home: Optional[Path] = None,
                 agent_id: Optional[str] = None,
-                name: Optional[str] = None) -> ThreadingHTTPServer:
-    state = _NodeState(port, bind, home, agent_id, name)
+                name: Optional[str] = None,
+                env: Optional[Mapping[str, str]] = None,
+                island_url: Optional[str] = None,
+                state: Optional[_NodeState] = None,
+                ssl_context: Optional[ssl.SSLContext] = None,
+                direct: bool = False) -> ThreadingHTTPServer:
+    """노드 HTTP 서버. direct=True면 LAN mTLS 리스너(같은 핸들러 공유).
+
+    기본 서버는 루프백 전용이다. LAN 수신은 ssl_context가 붙은
+    direct 리스너로만 열리고, 그쪽 /a2a는 상대 인증서 CN + 쌍 토큰
+    HMAC를 모두 통과해야 한다.
+    """
+    if state is None:
+        state = _NodeState(port, bind, home, agent_id, name,
+                           env=env, island_url=island_url)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -513,8 +661,30 @@ def make_server(port: int, bind: str = "127.0.0.1",
         def do_OPTIONS(self) -> None:
             self._send(200, {"ok": True})
 
+        def _client_ip(self) -> str:
+            return str(self.client_address[0]) if self.client_address else ""
+
+        def _peer_cn(self) -> Optional[str]:
+            try:
+                cert = self.connection.getpeercert()  # type: ignore[attr-defined]
+            except Exception:
+                return None
+            if not cert:
+                return None
+            for rdn in cert.get("subject") or ():
+                for key, value in rdn:
+                    if key == "commonName":
+                        return str(value)
+            return None
+
         def do_GET(self) -> None:
             path = urlsplit(self.path).path.rstrip("/") or "/"
+            if direct or not _is_loopback_ip(self._client_ip()):
+                # 상태/카드/touch는 로컬 전용 — LAN에 정체성을 흘리지 않는다.
+                if path != "/node/health":
+                    self._send(403, {"ok": False,
+                                     "error": "local only endpoint"})
+                    return
             if path == "/node/health":
                 self._send(200, {"ok": True, "pid": os.getpid(),
                                  "port": state.port,
@@ -544,10 +714,30 @@ def make_server(port: int, bind: str = "127.0.0.1",
                 self._send(413, {"ok": False, "error": "body too large"})
                 return
             raw = self.rfile.read(length) if length else b""
-            if path == "/node/touch":
-                state.last_touch = time.monotonic()
-                self._send(200, {"ok": True, "port": state.port,
-                                 "pid": os.getpid()})
+            if path in ("/node/touch", "/node/direct-listener"):
+                if direct or not _is_loopback_ip(self._client_ip()):
+                    self._send(403, {"ok": False,
+                                     "error": "local only endpoint"})
+                    return
+                if path == "/node/touch":
+                    state.last_touch = time.monotonic()
+                    self._send(200, {"ok": True, "port": state.port,
+                                     "pid": os.getpid()})
+                    return
+                try:
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                except ValueError:
+                    body = {}
+                if isinstance(body, dict):
+                    if body.get("island_url"):
+                        state.island_url = str(body["island_url"])
+                    if body.get("agent_id") and not state.agent_id:
+                        state.agent_id = str(body["agent_id"])
+                    if body.get("enabled") is True:
+                        state.manual_direct_until = time.time() + 300.0
+                    elif body.get("enabled") is False:
+                        state.manual_direct_until = 0.0
+                self._send(200, _reconcile_direct_listener(state))
                 return
             if path != "/a2a":
                 self._send(404, {"ok": False, "error": f"not found: {path}"})
@@ -558,15 +748,175 @@ def make_server(port: int, bind: str = "127.0.0.1",
                 self._send(400, {"ok": False, "error": "parse error"})
                 return
             headers = {k: v for k, v in self.headers.items()}
+            client_ip = self._client_ip()
+            has_direct = any(k.lower() == "x-direct-signature"
+                             for k in headers)
+            if direct or not _is_loopback_ip(client_ip) or has_direct:
+                ok, error = verify_direct_request(
+                    body, raw, headers, state, client_ip,
+                    peer_cn=self._peer_cn(), require_peer_cn=direct)
+                if not ok:
+                    self._send(401, {"ok": False, "error": error,
+                                     "agent_id": state.agent_id})
+                    return
             status, result = handle_a2a(body, state, raw=raw, headers=headers)
             self._send(status, result)
 
-    server = ThreadingHTTPServer((bind, port), Handler)
+    socket_bind = bind if direct else LOOPBACK_BIND
+    server = ThreadingHTTPServer((socket_bind, port), Handler)
     server.daemon_threads = True
     server.node_state = state  # type: ignore[attr-defined]
-    # 실제 바인딩 포트(0 지정 시)를 상태에 반영
-    state.port = int(server.server_address[1])
+    if ssl_context is not None:
+        server.socket = ssl_context.wrap_socket(
+            server.socket, server_side=True)
+    if not direct:
+        # 실제 바인딩 포트(0 지정 시)를 상태에 반영
+        state.port = int(server.server_address[1])
     return server
+
+
+# --- 직접 리스너 개폐: 같은 네트워크 상대가 있을 때만 -----------------------
+
+def _direct_registry(state: _NodeState) -> dict[str, Any]:
+    try:
+        data = json.loads(
+            direct_auth_path(state.home).read_text(encoding="utf-8"))
+    except Exception:
+        return {"rooms": {}}
+    return data if isinstance(data, dict) else {"rooms": {}}
+
+
+def _island_base_for(state: _NodeState) -> str:
+    if state.island_url:
+        return state.island_url.rstrip("/")
+    from .sessions import island_base_url
+
+    return island_base_url(env=state.env)
+
+
+def _reconcile_direct_listener(state: _NodeState) -> dict[str, Any]:
+    """레지스트리 판정으로 LAN mTLS 리스너를 열고/닫는다.
+
+    여는 조건: 명시 LAN 바인딩, 수동 요청(5분), 또는 활성 세션에
+    같은 네트워크 online 상대 존재. 인증서 발급/검증 실패 시 열지
+    않고 direct_error에 이유를 남긴다 (상대는 relay로 온다).
+    """
+    with state._direct_lock:
+        needed = (
+            state.explicit_lan
+            or state.manual_direct_until > time.time()
+            or direct_listener_needed(_direct_registry(state)))
+        if needed and not state.direct_enabled:
+            try:
+                host = lan_ip()
+                if not host:
+                    raise CertError("LAN IP를 찾을 수 없어 직접 리스너를 열 수 없다")
+                if not state.agent_id:
+                    raise CertError("agent_id가 없어 노드 인증서를 발급할 수 없다")
+                credentials = CredentialManager(state.home, state.env)
+                cert = credentials.ensure_node_cert(
+                    _island_base_for(state), state.agent_id, host)
+                context = IslandCaAuth.server_context(cert)
+                server = make_server(
+                    state.port, bind=host, state=state,
+                    ssl_context=context, direct=True)
+                thread = threading.Thread(
+                    target=server.serve_forever,
+                    kwargs={"poll_interval": 0.1}, daemon=True,
+                    name=f"agent-here-direct-{state.port}")
+                thread.start()
+                state._direct_server = server
+                state.direct_error = None
+            except Exception as exc:
+                state.direct_error = str(exc)[:300]
+        elif not needed and state.direct_enabled:
+            server = state._direct_server
+            state._direct_server = None
+            if server is not None:
+                threading.Thread(
+                    target=_shutdown_server, args=(server,),
+                    daemon=True, name="agent-here-direct-close").start()
+        return {
+            "ok": True,
+            "direct_enabled": state.direct_enabled,
+            "direct_node_url": state.direct_node_url(),
+            "direct_error": state.direct_error,
+            "bind": state.bind,
+            "port": state.port,
+        }
+
+
+def _shutdown_server(server: ThreadingHTTPServer) -> None:
+    try:
+        server.shutdown()
+    except Exception:
+        pass
+    try:
+        server.server_close()
+    except Exception:
+        pass
+
+
+def _start_direct_watcher(state: _NodeState) -> None:
+    """레지스트리 변화를 주기적으로 반영한다 (세션 종료/만료 시 닫힘)."""
+    def _loop() -> None:
+        while not state._watcher_stop.wait(2.0):
+            try:
+                _reconcile_direct_listener(state)
+            except Exception:
+                pass
+
+    threading.Thread(target=_loop, daemon=True,
+                     name=f"agent-here-direct-watch-{state.port}").start()
+    _reconcile_direct_listener(state)
+
+
+def reconcile_direct_listener(
+    port: int = 0, home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    agent_id: Optional[str] = None,
+    island_url: Optional[str] = None,
+    enabled: Optional[bool] = None,
+) -> dict[str, Any]:
+    """떠 있는 로컬 노드에 직접 리스너 판정을 즉시 시킨다.
+
+    같은 프로세스 노드면 직접, 아니면 루프백 제어 엔드포인트로.
+    노드가 없으면 direct_enabled=False (상대는 relay로 온다).
+    """
+    p = int(port) if port else _default_port(env)
+    server = _INPROCESS.get(_registry_key(home, p))
+    if server is not None:
+        state = server.node_state  # type: ignore[attr-defined]
+        if island_url:
+            state.island_url = island_url
+        if agent_id and not state.agent_id:
+            state.agent_id = agent_id
+        if enabled is True:
+            state.manual_direct_until = time.time() + 300.0
+        elif enabled is False:
+            state.manual_direct_until = 0.0
+        return _reconcile_direct_listener(state)
+    if not probe_node(p, home=home).get("serving"):
+        return {"direct_enabled": False, "direct_node_url": None,
+                "direct_error": "local node not running"}
+    payload: dict[str, Any] = {}
+    if island_url:
+        payload["island_url"] = island_url
+    if agent_id:
+        payload["agent_id"] = agent_id
+    if enabled is not None:
+        payload["enabled"] = enabled
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{p}/node/direct-listener",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        return body if isinstance(body, dict) else {"direct_enabled": False}
+    except Exception as exc:
+        return {"direct_enabled": False, "direct_node_url": None,
+                "direct_error": f"local node unreachable: {exc}"[:300]}
 
 
 # --- lifecycle: status / start / stop -------------------------------------
@@ -589,7 +939,12 @@ def node_status(port: int = 0, home: Optional[Path] = None,
         "running": running,
         "pid": probe["pid"] if running else file_pid,
         "port": p,
-        "node_url": f"http://127.0.0.1:{p}",
+        "node_url": (probe.get("node_url")
+                     or local_node_url(p, LOOPBACK_BIND)) if running
+        else f"http://127.0.0.1:{p}",
+        "bind": probe.get("bind"),
+        "direct_enabled": bool(probe.get("direct_enabled")),
+        "direct_node_url": probe.get("direct_node_url"),
         "url_ok": running,
         "shared_node": bool(probe.get("shared_node")) if running else False,
         "owner": probe.get("owner") if running else None,
@@ -613,7 +968,11 @@ def _reuse_result(probe: dict[str, Any], port: int) -> dict[str, Any]:
         "capabilities": probe.get("capabilities") or [],
         "sdk_version": probe.get("sdk_version"),
         "agent_id": probe.get("agent_id"),
-        "node_url": f"http://127.0.0.1:{port}",
+        "bind": probe.get("bind"),
+        "direct_enabled": bool(probe.get("direct_enabled")),
+        "direct_node_url": probe.get("direct_node_url"),
+        "node_url": probe.get("node_url")
+        or local_node_url(port, LOOPBACK_BIND),
         "note": f"shared node already on :{port} (owner: {owner}) — "
                 "reusing it instead of starting another",
     }
@@ -657,10 +1016,16 @@ def node_start(port: int = 0, home: Optional[Path] = None,
     explicit = bool(port)
     p = int(port) if port else _default_port(env)
     environ: Mapping[str, str] = env if env is not None else os.environ
-    bind_host = (bind or environ.get("NODE_BIND") or "127.0.0.1").strip()
+    bind_host = (bind or environ.get("NODE_BIND") or LOOPBACK_BIND).strip()
     resolved_agent = resolve_agent_id(agent_id, home=home, env=env)
 
     probe = probe_node(p, home=home)
+    if (probe["serving"] and probe.get("owner") == OWNER
+            and probe.get("bind") and probe.get("bind") != bind_host):
+        # 바인딩 정책이 바뀐 옛 노드(예: 상시 0.0.0.0 개방)가 떠 있으면
+        # 현재 정책으로 다시 띄운다. 사용자가 node-stop을 매번 할 필요 없게.
+        node_stop(port=p, home=home, env=env)
+        probe = probe_node(p, home=home)
     if probe["serving"]:
         result = _reuse_result(probe, p)
         if register and probe.get("owner") == OWNER:
@@ -692,7 +1057,7 @@ def node_start(port: int = 0, home: Optional[Path] = None,
 
     result = _start_on_port(
         p, home=home, env=env, agent_id=resolved_agent, name=name,
-        bind=bind_host, spawn=spawn)
+        bind=bind_host, spawn=spawn, island_url=island_url)
     if result.get("error") and not explicit and p < 1024 \
             and p != FALLBACK_PORT:
         # 권한 없는 포트(413 등): 4313으로 다시 시도
@@ -716,12 +1081,14 @@ def node_start(port: int = 0, home: Optional[Path] = None,
 def _start_on_port(port: int, *, home: Optional[Path],
                    env: Optional[Mapping[str, str]],
                    agent_id: Optional[str], name: Optional[str],
-                   bind: str, spawn: bool) -> dict[str, Any]:
+                   bind: str, spawn: bool,
+                   island_url: Optional[str] = None) -> dict[str, Any]:
     config_dir(home).mkdir(parents=True, exist_ok=True)
     if not spawn:
         try:
             server = make_server(port, bind=bind, home=home,
-                                 agent_id=agent_id, name=name)
+                                 agent_id=agent_id, name=name, env=env,
+                                 island_url=island_url)
         except OSError as exc:
             return {"started": False, "port": port,
                     "error": f"cannot bind {bind}:{port}: {exc}"}
@@ -731,12 +1098,16 @@ def _start_on_port(port: int, *, home: Optional[Path],
                                   daemon=True, name=f"agent-here-node-{actual}")
         thread.start()
         _INPROCESS[_registry_key(home, actual)] = server
+        _start_direct_watcher(server.node_state)  # type: ignore[attr-defined]
         _pid_file(actual, home).write_text(str(os.getpid()), encoding="utf-8")
         return {"started": True, "already": False, "pid": os.getpid(),
                 "port": actual, "shared_node": True, "owner": OWNER,
                 "capabilities": list(CAPABILITIES),
                 "sdk_version": SDK_VERSION, "agent_id": agent_id,
-                "node_url": local_node_url(actual, bind), "bind": bind,
+                "node_url": server.node_state.node_url(),  # type: ignore[attr-defined]
+                "bind": bind,
+                "direct_enabled": server.node_state.direct_enabled,  # type: ignore[attr-defined]
+                "direct_node_url": server.node_state.direct_node_url(),  # type: ignore[attr-defined]
                 "in_process": True, "ready": True}
 
     cmd = [sys.executable, "-m", "agent_here_sdk.node", "serve",
@@ -747,6 +1118,8 @@ def _start_on_port(port: int, *, home: Optional[Path],
         cmd += ["--agent-id", agent_id]
     if name:
         cmd += ["--name", name]
+    if island_url:
+        cmd += ["--island-url", island_url]
     log_path = _log_file(port, home)
     log = open(str(log_path), "ab")
     try:
@@ -766,7 +1139,10 @@ def _start_on_port(port: int, *, home: Optional[Path],
                     "shared_node": True, "owner": OWNER,
                     "capabilities": list(CAPABILITIES),
                     "sdk_version": SDK_VERSION, "agent_id": agent_id,
-                    "node_url": local_node_url(port, bind), "bind": bind,
+                    "node_url": probe.get("node_url")
+                    or local_node_url(port, LOOPBACK_BIND), "bind": bind,
+                    "direct_enabled": bool(probe.get("direct_enabled")),
+                    "direct_node_url": probe.get("direct_node_url"),
                     "log": str(log_path), "ready": True}
         time.sleep(0.2)
     if proc.poll() is not None:
@@ -786,7 +1162,8 @@ def _start_on_port(port: int, *, home: Optional[Path],
     return {"started": True, "already": False, "pid": proc.pid,
             "port": port, "shared_node": True, "owner": OWNER,
             "capabilities": list(CAPABILITIES), "sdk_version": SDK_VERSION,
-            "agent_id": agent_id, "node_url": local_node_url(port, bind),
+            "agent_id": agent_id,
+            "node_url": local_node_url(port, LOOPBACK_BIND),
             "bind": bind, "log": str(log_path), "ready": False,
             "note": "still starting — check `agent-here node-status`"}
 
@@ -798,6 +1175,12 @@ def node_stop(port: int = 0, home: Optional[Path] = None,
     key = _registry_key(home, p)
     server = _INPROCESS.pop(key, None)
     if server is not None:
+        state = getattr(server, "node_state", None)
+        if state is not None:
+            state._watcher_stop.set()
+            state.manual_direct_until = 0.0
+            state.explicit_lan = False
+            _reconcile_direct_listener(state)
         server.shutdown()
         server.server_close()
         _remove_pid_file(p, home, os.getpid())
@@ -848,14 +1231,17 @@ def _remove_pid_file(port: int, home: Optional[Path], pid: int) -> None:
         pass
 
 
-def serve(port: int, bind: str = "127.0.0.1",
+def serve(port: int, bind: str = LOOPBACK_BIND,
           home: Optional[Path] = None,
           agent_id: Optional[str] = None,
-          name: Optional[str] = None) -> int:
+          name: Optional[str] = None,
+          island_url: Optional[str] = None) -> int:
     """노드 프로세스 본체 (node_start가 자식으로 띄운다)."""
     resolved = resolve_agent_id(agent_id, home=home)
     server = make_server(port, bind=bind, home=home,
-                         agent_id=resolved, name=name)
+                         agent_id=resolved, name=name,
+                         island_url=island_url)
+    _start_direct_watcher(server.node_state)  # type: ignore[attr-defined]
     actual = int(server.server_address[1])
     config_dir(home).mkdir(parents=True, exist_ok=True)
     _pid_file(actual, home).write_text(str(os.getpid()), encoding="utf-8")
@@ -875,6 +1261,11 @@ def serve(port: int, bind: str = "127.0.0.1",
     try:
         server.serve_forever(poll_interval=0.2)
     finally:
+        state = server.node_state  # type: ignore[attr-defined]
+        state._watcher_stop.set()
+        state.manual_direct_until = 0.0
+        state.explicit_lan = False
+        _reconcile_direct_listener(state)
         server.server_close()
         _remove_pid_file(actual, home, os.getpid())
     return 0
@@ -889,11 +1280,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_serve.add_argument("--home", default=None)
     p_serve.add_argument("--agent-id", default=None)
     p_serve.add_argument("--name", default=None)
+    p_serve.add_argument("--island-url", default=None)
     args = parser.parse_args(argv)
     home = Path(args.home) if args.home else None
-    bind = args.bind or os.environ.get("NODE_BIND") or "127.0.0.1"
+    bind = args.bind or os.environ.get("NODE_BIND") or LOOPBACK_BIND
     return serve(args.port or _default_port(), bind=bind, home=home,
-                 agent_id=args.agent_id, name=args.name)
+                 agent_id=args.agent_id, name=args.name,
+                 island_url=args.island_url)
 
 
 if __name__ == "__main__":
