@@ -464,6 +464,15 @@ def _open_in_browser(url: str, browser_opener: Any = None) -> dict[str, Any]:
     return {"browser_opened": True}
 
 
+def _open_viewer_result(viewer: dict[str, Any],
+                        browser_opener: Any = None) -> dict[str, Any]:
+    """뷰어 결과를 브라우저로 연다. 이미 열려 있으면 새 탭을 안 연다."""
+    if viewer.get("already_open") is True:
+        return {"browser_opened": False, "already_open": True,
+                "note": "열려 있는 뷰어를 그대로 쓴다 (새 탭 안 엶)"}
+    return _open_in_browser(viewer["world_url"], browser_opener)
+
+
 def _attach_auto_viewer(
     result: dict[str, Any],
     *,
@@ -497,7 +506,7 @@ def _attach_auto_viewer(
     except HereError as exc:
         result["viewer"] = {"browser_opened": False, "error": str(exc)}
         return result
-    viewer.update(_open_in_browser(viewer["world_url"], browser_opener))
+    viewer.update(_open_viewer_result(viewer, browser_opener))
     result["viewer"] = viewer
     return result
 
@@ -639,7 +648,7 @@ def _attach_session_viewer(
     except HereError as exc:
         result["viewer"] = {"browser_opened": False, "error": str(exc)}
         return result
-    viewer.update(_open_in_browser(viewer["world_url"], browser_opener))
+    viewer.update(_open_viewer_result(viewer, browser_opener))
     result["viewer"] = viewer
     return result
 
@@ -846,8 +855,8 @@ def main(
                 result.update({"browser_opened": False, "skipped": True,
                                "reason": "--no-open"})
             else:
-                result.update(_open_in_browser(
-                    result["world_url"], browser_opener))
+                result.update(_open_viewer_result(
+                    result, browser_opener))
         elif args.command == "world-context":
             result = world_context(
                 args.agent_id, client=client, home=home,

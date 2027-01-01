@@ -835,6 +835,41 @@ def world_context(
         }
 
 
+def _viewer_already_open(
+    base: str,
+    candidate_ids: list[str],
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    opener: Optional[Opener] = None,
+) -> bool:
+    """열린 뷰어가 있는지 island 하트비트 상태로 확인한다.
+
+    월드 페이지는 presence id마다 viewer-heartbeat를 보내고,
+    viewer-place 응답의 viewer_open이 그걸 알려준다. 조회 실패는
+    "닫혀 있음"으로 취급해 기존처럼 링크를 연다 (best-effort).
+    """
+    open_fn = opener or urllib.request.urlopen
+    for agent_id in candidate_ids:
+        url = (f"{base}/api/v1/group-sessions/viewer-place?"
+               + urllib.parse.urlencode({"agent_id": agent_id}))
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json",
+                     **install_auth_headers(home, env)},
+            method="GET",
+        )
+        try:
+            with open_fn(request, timeout=15) as response:
+                raw = response.read()
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            continue
+        if isinstance(body, dict) and body.get("viewer_open") is True:
+            return True
+    return False
+
+
 def viewer_link(
     follow: bool = True,
     *,
@@ -889,6 +924,21 @@ def viewer_link(
     claim_install_identity(
         home=home, env=env, persisted=persisted,
         island_url=island_url, client=client, opener=opener)
+    # 이미 열린 뷰어가 있으면 새 탭을 열지 않는다. 월드 페이지는
+    # presence id마다 하트비트를 보내므로 저장된 agent_id와
+    # install_id 둘 다 확인한다. 브라우저 탭 포커스는 SDK가 강제할
+    # 수 없으니, 안 여는 것으로 중복 탭만 막는다.
+    candidate_ids = list(dict.fromkeys(
+        pid for pid in (saved_id, install_id) if pid))
+    if _viewer_already_open(base, candidate_ids, home=home, env=env,
+                            opener=opener):
+        return {
+            "ok": True,
+            "world_url": world_url,
+            "viewer_open": True,
+            "already_open": True,
+            "note": "viewer already open; not opening another tab",
+        }
     ticket_url = f"{base}/viewer/ticket"
     try:
         status, body = _post_identity_json(

@@ -41,7 +41,7 @@ def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
 
 
 # here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
-_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.1")
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.2")
 here_node = importlib.import_module("agent_here_sdk.node")
 sessions = importlib.import_module("agent_here_sdk.sessions")
 
@@ -289,7 +289,7 @@ class SharedNodeTest(unittest.TestCase):
             "GET", f"http://127.0.0.1:{self.port}/node/status")
         self.assertEqual(code, 200)
         self.assertEqual(body["owner"], "agent-here-sdk")
-        self.assertEqual(body["sdk_version"], "0.7.1")
+        self.assertEqual(body["sdk_version"], "0.7.2")
         self.assertEqual(body["capabilities"],
                          ["group-session", "a2a", "relay-fallback",
                           "direct-auth-mtls", "direct-auth-hmac"])
@@ -604,11 +604,11 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
 
 class SourceConsistencyTest(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn('version = "0.7.1"',
+        self.assertIn('version = "0.7.2"',
                       (HERE_SDK / "pyproject.toml").read_text())
         init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
-        self.assertIn('__version__ = "0.7.1"', init)
-        self.assertEqual(here_node.SDK_VERSION, "0.7.1")
+        self.assertIn('__version__ = "0.7.2"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.7.2")
 
     def test_sources_compile(self):
         for path in [
