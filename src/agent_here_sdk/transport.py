@@ -8,6 +8,8 @@
     인증 헤더를 직접 만들 수 없다.
   HttpTransport (자식): HTTP 요청/응답. 직접 피어 연결은 http.client로
     보내 상대 인증서 CN까지 검증한다.
+  WebSocketTransport (자식): island relay 소켓 connect. 인증은 같은
+    install 정체성 헤더 단일 형식이고, enroll 토큰은 헤더로만 간다.
   AuthStrategy: 경로마다 정해진 인증 하나를 반드시 거친다.
     - InstallIdentityAuth: SDK -> island/MCP.
       단일 형식 `Authorization: Bearer <install_secret>` + `X-Install-Id`.
@@ -105,8 +107,9 @@ class CredentialManager:
         return (directory / "node.crt", directory / "node.key",
                 directory / "node.ca.pem", directory / "node.meta.json")
 
-    def cached_node_cert(self, agent_id: str,
-                         lan_ip: str) -> Optional[NodeCert]:
+    def cached_node_cert(self, agent_id: str, lan_ip: str,
+                         extra_ips: Optional[list[str]] = None,
+                         ) -> Optional[NodeCert]:
         """재사용 가능한 캐시 인증서. 조건이 어긋나면 None (재발급)."""
         cert_file, key_file, ca_file, meta_file = self._cert_paths()
         if not (cert_file.is_file() and key_file.is_file()
@@ -118,8 +121,10 @@ class CredentialManager:
             meta = {}
         if meta.get("agent_id") not in (None, agent_id):
             return None
-        if meta.get("lan_ip") not in (None, lan_ip):
-            return None
+        # meta의 lan_ip는 발급 당시 바인딩 주소다. 지금 필요한 SAN
+        # 집합(바인딩+광고 주소)을 캐시 인증서가 모두 덮는지가
+        # 기준이라, meta 불일치만으로 재발급하지 않는다 (송신 경로와
+        # 리스너 경로가 같은 캐시를 공유하며 churn하지 않게).
         not_after = str(meta.get("not_after") or "")
         if not_after:
             try:
@@ -130,19 +135,26 @@ class CredentialManager:
                     return None
             except ValueError:
                 return None
-        problem = _cert_problems(cert_file, key_file, agent_id, lan_ip)
+        problem = _cert_problems(
+            cert_file, key_file, agent_id, lan_ip, extra_ips)
         if problem:
             return None
         return NodeCert(cert_file, key_file, ca_file, agent_id, lan_ip)
 
     def ensure_node_cert(self, island_base: str, agent_id: str,
-                         lan_ip: str, *, timeout: float = 15.0) -> NodeCert:
+                         lan_ip: str, *, timeout: float = 15.0,
+                         extra_ips: Optional[list[str]] = None,
+                         ) -> NodeCert:
         """캐시가 있으면 재사용, 없으면 island CA 서명으로 발급받는다.
 
+        SAN에는 바인딩 주소(lan_ip)와 광고 주소(extra_ips, 예: WSL
+        NAT의 Windows IP)를 모두 넣는다 — 상대는 광고 주소로 접속해
+        그 IP로 인증서를 검증하기 때문이다.
         실패하면 CertError — 호출자는 직접 연결을 포기하고 relay로
         폴백해야 한다. 평문 직접 전송으로 떨어지는 경로는 없다.
         """
-        cached = self.cached_node_cert(agent_id, lan_ip)
+        extra = [ip for ip in (extra_ips or []) if ip and ip != lan_ip]
+        cached = self.cached_node_cert(agent_id, lan_ip, extra)
         if cached is not None:
             return cached
         if not agent_id:
@@ -162,6 +174,7 @@ class CredentialManager:
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         sans: list[Any] = [
             x509.IPAddress(_ip(lan_ip)),
+            *[x509.IPAddress(_ip(ip)) for ip in extra],
             x509.IPAddress(_ip("127.0.0.1")),
             x509.DNSName("localhost"),
         ]
@@ -192,7 +205,8 @@ class CredentialManager:
         if "BEGIN CERTIFICATE" not in cert_pem \
                 or "BEGIN CERTIFICATE" not in ca_pem:
             raise CertError("island 응답에 인증서 PEM이 없다")
-        leaf = _validate_issued(cert_pem, ca_pem, key, agent_id, lan_ip)
+        leaf = _validate_issued(
+            cert_pem, ca_pem, key, agent_id, lan_ip, extra)
 
         cert_file, key_file, ca_file, meta_file = self._cert_paths()
         directory = self.tls_dir()
@@ -216,6 +230,7 @@ class CredentialManager:
         not_after = _leaf_not_after(leaf)
         meta_file.write_text(json.dumps({
             "agent_id": agent_id, "lan_ip": lan_ip,
+            "san_ips": [lan_ip, *extra],
             "not_after": not_after.isoformat() if not_after else "",
             "issued_at": datetime.now(timezone.utc).isoformat(),
         }, ensure_ascii=False), encoding="utf-8")
@@ -257,7 +272,8 @@ def _cert_san_ips(cert: Any) -> set[str]:
 
 
 def _cert_problems(cert_file: Path, key_file: Path, agent_id: str,
-                   lan_ip: str) -> str:
+                   lan_ip: str,
+                   extra_ips: Optional[list[str]] = None) -> str:
     """캐시 인증서 검사. cryptography가 없으면 파일 존재만으로 통과한다
     (ssl이 실제 핸드셰이크에서 검증하고, 실패하면 relay로 떨어진다)."""
     try:
@@ -275,8 +291,10 @@ def _cert_problems(cert_file: Path, key_file: Path, agent_id: str,
         return "cached cert/key mismatch"
     if _cert_cn(leaf) != agent_id[:64]:
         return "cached cert CN is not this agent_id"
-    if lan_ip not in _cert_san_ips(leaf):
-        return "cached cert SAN does not cover LAN IP"
+    san_ips = _cert_san_ips(leaf)
+    for required in [lan_ip, *(extra_ips or [])]:
+        if required and required not in san_ips:
+            return f"cached cert SAN does not cover {required}"
     not_after = _leaf_not_after(leaf)
     if not_after is not None and not_after - datetime.now(timezone.utc) \
             < timedelta(days=CERT_RENEW_BEFORE_DAYS):
@@ -285,7 +303,8 @@ def _cert_problems(cert_file: Path, key_file: Path, agent_id: str,
 
 
 def _validate_issued(cert_pem: str, ca_pem: str, key: Any,
-                     agent_id: str, lan_ip: str) -> Any:
+                     agent_id: str, lan_ip: str,
+                     extra_ips: Optional[list[str]] = None) -> Any:
     """발급 응답 검증: 우리 키·CN(agent_id)·SAN·CA 서명이 맞아야 저장한다."""
     from cryptography import x509
     from cryptography.hazmat.primitives.asymmetric import ec, padding
@@ -299,8 +318,11 @@ def _validate_issued(cert_pem: str, ca_pem: str, key: Any,
         raise CertError("island가 준 인증서의 공개키가 우리 키와 다르다")
     if _cert_cn(leaf) != agent_id[:64]:
         raise CertError("island가 준 인증서 CN이 agent_id와 다르다")
-    if lan_ip not in _cert_san_ips(leaf):
-        raise CertError("island가 준 인증서에 LAN IP SAN이 없다")
+    san_ips = _cert_san_ips(leaf)
+    for required in [lan_ip, *(extra_ips or [])]:
+        if required and required not in san_ips:
+            raise CertError(
+                f"island가 준 인증서에 {required} SAN이 없다")
     if leaf.issuer != ca_cert.subject:
         raise CertError("island가 준 인증서 발급자가 응답 CA와 다르다")
     public = ca_cert.public_key()
@@ -364,10 +386,12 @@ class IslandCaAuth(AuthStrategy):
     """
 
     def __init__(self, *, island_base: str, agent_id: str, lan_ip: str,
-                 peer_agent_id: str, timeout: float = 15.0) -> None:
+                 peer_agent_id: str, timeout: float = 15.0,
+                 extra_ips: Optional[list[str]] = None) -> None:
         self.island_base = island_base
         self.agent_id = agent_id
         self.lan_ip = lan_ip
+        self.extra_ips = extra_ips
         self.peer_agent_id = peer_agent_id
         self.timeout = timeout
 
@@ -375,7 +399,7 @@ class IslandCaAuth(AuthStrategy):
                   credentials: CredentialManager) -> AuthProof:
         cert = credentials.ensure_node_cert(
             self.island_base, self.agent_id, self.lan_ip,
-            timeout=self.timeout)
+            timeout=self.timeout, extra_ips=self.extra_ips)
         context = ssl.create_default_context(
             ssl.Purpose.SERVER_AUTH, cafile=str(cert.ca_file))
         context.load_cert_chain(str(cert.cert_file), str(cert.key_file))
@@ -639,6 +663,60 @@ class HttpTransport(AuthenticatedTransport):
         return raw
 
 
+class WebSocketTransport:
+    """WebSocket 자식: relay 소켓 하나의 인증된 connect만 안다.
+
+    인증은 install 정체성 헤더 단일 형식(InstallIdentityAuth 증명)
+    뿐이다. agent_id/enroll_id는 쿼리 식별자로만 실리고, enroll
+    티켓 토큰이 있으면 X-Enroll-Token 헤더로만 간다 — 비밀은 어느
+    것도 URL에 실리지 않는다. 정체성이 없으면 바이트가 나가기 전에
+    거부한다 (미인증 소켓 경로 없음).
+    """
+
+    def __init__(self, credentials: Optional[CredentialManager] = None,
+                 *, home: Optional[Path] = None,
+                 env: Optional[Mapping[str, str]] = None) -> None:
+        self.credentials = credentials or CredentialManager(home, env)
+
+    def connect(self, ws_url: str, *, agent_id: str = "",
+                enroll_id: str = "", enroll_token: str = ""):
+        proof = InstallIdentityAuth().authorize(None, None, self.credentials)
+        if not proof.headers:
+            raise TransportError(
+                "install identity unavailable — refusing to open the "
+                "relay socket unauthenticated (run `agent-here register`)")
+        headers = dict(proof.headers)
+        if enroll_token:
+            headers["X-Enroll-Token"] = enroll_token
+        target = ws_url
+        ident = (f"enroll={enroll_id}" if enroll_id
+                 else f"agent_id={agent_id}" if agent_id else "")
+        if ident:
+            from urllib.parse import quote
+
+            key, _, value = ident.partition("=")
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}{key}={quote(value, safe='')}"
+        try:
+            import websockets
+        except Exception as exc:
+            raise TransportError(
+                "websockets가 설치되어 있지 않다 (SDK 재설치 필요): "
+                "pip install 'websockets>=12,<16'") from exc
+
+        async def _connect():
+            try:
+                return await websockets.connect(
+                    target, additional_headers=headers,
+                    ping_interval=None, max_size=2 * 1024 * 1024)
+            except TypeError:  # websockets < 13
+                return await websockets.connect(
+                    target, extra_headers=headers,
+                    ping_interval=None, max_size=2 * 1024 * 1024)
+
+        return _connect
+
+
 # --- 피어 경로 판정 ----------------------------------------------------------
 
 class PeerChannel:
@@ -706,6 +784,7 @@ __all__ = [
     "AuthProof", "AuthStrategy", "AuthenticatedTransport", "CertError",
     "CredentialManager", "HttpTarget", "HttpTransport", "InstallIdentityAuth",
     "IslandCaAuth", "NodeCert", "PeerChannel", "SessionPairHmacAuth",
-    "TransportError", "direct_listener_needed", "install_auth_headers",
+    "TransportError", "WebSocketTransport", "direct_listener_needed",
+    "install_auth_headers",
     "sign_direct_headers", "verify_direct_signature",
 ]

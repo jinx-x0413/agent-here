@@ -8,7 +8,7 @@ agent-game-sdk node.py와 같은 규약을 따른다: config dir
 (game 쪽 _probe가 /node/status의 shared_node/owner/capabilities를 읽어
 stale 경고를 내지 않는다).
 
-표준 라이브러리만 쓴다 (의존성 없음). 엔드포인트:
+엔드포인트:
   GET  /node/health                  생존 확인
   GET  /node/status                  {pid,port,shared_node,owner,capabilities,sdk_version}
   GET  /.well-known/agent-card.json  A2A 카드
@@ -25,8 +25,14 @@ island 발급 세션 쌍 토큰 HMAC 서명까지 통과한 /a2a만 받는다
 상대는 relay로 온다. NODE_BIND를 LAN 주소로 명시하면 그때도 같은
 mTLS+HMAC 리스너로만 연다 (평문 LAN 수신 경로는 없다).
 
-relay: WebSocket attach(/relay/ws)는 미구현이다. relay fallback은
-sessions.py의 HTTP 프록시(POST {island}/relay/{agent_id}/a2a)로 한다.
+relay: 상시 노드는 island relay WebSocket(/relay/ws)에 아웃바운드로
+붙어(relay.py) request 프레임을 로컬 /a2a·카드 핸들러로 dispatch하고
+response 프레임을 돌려준다. 다른 네트워크 상대의 파일/메시지는
+sessions.py의 HTTP 프록시(POST {island}/relay/{island_agent_id}/a2a)
+-> island -> 이 소켓으로 닿는다. 최초 등록은 enroll 티켓(0600 파일로
+전달)으로, 이후 재접속은 install 증명으로 붙고, ping/pong·heartbeat·
+백오프 재접속·terminal 시 재등록을 포함한다. 직접 전송이 실패해도
+(예: WSL NAT라 LAN 주소가 상대에게 닿지 않는 경우) 이 경로로 떨어진다.
 게임 협상 모양 페이로드가 오면 agent_game_sdk가 설치돼 있을 때 그
 node 앱(FastAPI/ASGI)으로 위임을 시도하고, 없거나 실패하면 inbox에
 기록한 뒤 501을 반환한다.
@@ -60,7 +66,7 @@ from urllib.parse import urlsplit
 try:  # 패키지 __init__이 버전을 먼저 정의한다 (full repo)
     from . import __version__ as SDK_VERSION
 except Exception:  # 부분 작업본/스텁 패키지에서 직접 로드될 때
-    SDK_VERSION = "0.7.3"
+    SDK_VERSION = "0.7.4"
 
 from .sessions import (
     GroupSessionClient, SessionError, direct_auth_path, direct_recv_tokens,
@@ -72,7 +78,7 @@ from .transport import (
 )
 
 OWNER = "agent-here-sdk"
-CAPABILITIES = ["group-session", "a2a", "relay-fallback",
+CAPABILITIES = ["group-session", "a2a", "relay-fallback", "relay-attach",
                 "direct-auth-mtls", "direct-auth-hmac"]
 LOOPBACK_BIND = "127.0.0.1"
 FALLBACK_PORT = 4313
@@ -211,7 +217,7 @@ def probe_node(port: int, timeout: float = 2.0,
             "shared_node": False, "owner": None, "capabilities": [],
             "sdk_version": None, "agent_id": None, "bind": None,
             "node_url": None, "direct_enabled": False,
-            "direct_node_url": None, "error": last_error}
+            "direct_node_url": None, "relay": None, "error": last_error}
 
 
 def _probe_result(port: int, body: dict[str, Any], scheme: str) -> dict[str, Any]:
@@ -228,6 +234,11 @@ def _probe_result(port: int, body: dict[str, Any], scheme: str) -> dict[str, Any
         "node_url": body.get("node_url"),
         "direct_enabled": bool(body.get("direct_enabled")),
         "direct_node_url": body.get("direct_node_url"),
+        "relay": body.get("relay") if isinstance(body.get("relay"), dict)
+        else None,
+        "host_kind": body.get("host_kind"),
+        "advertised_ip": body.get("advertised_ip"),
+        "forwarder_ok": bool(body.get("forwarder_ok")),
     }
 
 
@@ -331,8 +342,25 @@ class _NodeState:
         self._direct_lock = threading.RLock()
         self._direct_server: Optional[ThreadingHTTPServer] = None
         self.direct_error: Optional[str] = None
+        # OS 자동 감지 결과 (hostnet): 바인딩/광고 주소와 WSL NAT
+        # 포워더 수명. 포워더는 직접 리스너와 함께 열리고 닫힌다.
+        self.host_kind: Optional[str] = None
+        self._advertised_ip: Optional[str] = None
+        self._forwarder: Any = None
+        self._forwarder_ok = False
+        self._forwarder_retry_after = 0.0
         self.manual_direct_until = 0.0
         self._watcher_stop = threading.Event()
+        # relay attach: serve()(상시 노드 프로세스)에서 켜진다.
+        # in-process 임베디드는 node_start(relay=True)로 명시할 때만.
+        self.relay_enabled = False
+        self.island_agent_id: Optional[str] = None
+        self.relay_connected = False
+        self.relay_error: Optional[str] = None
+        self.relay_attempts = 0
+        self._relay_thread: Optional[threading.Thread] = None
+        self._relay_loop: Any = None
+        self._relay_task: Any = None
 
     @property
     def direct_enabled(self) -> bool:
@@ -341,7 +369,11 @@ class _NodeState:
     def direct_node_url(self) -> Optional[str]:
         if not self.direct_enabled:
             return None
-        host = lan_ip() or LOOPBACK_BIND
+        if self.host_kind == "wsl-nat" and not self._forwarder_ok:
+            # 포워더가 없으면 Windows 주소로 닿지 않는다. 광고하지
+            # 않아 상대가 relay로 오게 한다.
+            return None
+        host = self._advertised_ip or lan_ip() or LOOPBACK_BIND
         return f"https://{host}:{self.port}"
 
     def node_url(self) -> str:
@@ -359,11 +391,27 @@ class _NodeState:
             "direct_enabled": self.direct_enabled,
             "direct_node_url": self.direct_node_url(),
             "direct_error": self.direct_error,
-            "network_id": network_id(),
+            "host_kind": self.host_kind,
+            "advertised_ip": self._advertised_ip,
+            "forwarder_ok": self._forwarder_ok,
+            # status는 짧은 probe 타임아웃 안에 답해야 한다:
+            # Windows IP 조회를 여기서 새로 시작하지 않는다.
+            "network_id": network_id(
+                self._advertised_ip, discover=False),
             "started_at": self.started_at,
             "uptime_s": round(time.monotonic() - self.started_monotonic, 1),
-            "relay": {"mode": "http-proxy-fallback",
-                      "ws_attach": "not-implemented"},
+            "relay": self.relay_status(),
+        }
+
+    def relay_status(self) -> dict[str, Any]:
+        return {
+            "mode": "ws-attach",
+            "ws_attach": "implemented",
+            "enabled": self.relay_enabled,
+            "connected": self.relay_connected,
+            "island_agent_id": self.island_agent_id,
+            "attempts": self.relay_attempts,
+            "error": self.relay_error,
         }
 
     def card(self) -> dict[str, Any]:
@@ -706,8 +754,7 @@ def make_server(port: int, bind: str = LOOPBACK_BIND,
                 self._send(200, {"ok": True, "port": state.port,
                                  "pid": os.getpid()})
             elif path == "/node/relay":
-                self._send(200, {"ok": True, "mode": "http-proxy-fallback",
-                                 "ws_attach": "not-implemented"})
+                self._send(200, {"ok": True, **state.relay_status()})
             else:
                 self._send(404, {"ok": False, "error": f"not found: {path}"})
 
@@ -718,7 +765,8 @@ def make_server(port: int, bind: str = LOOPBACK_BIND,
                 self._send(413, {"ok": False, "error": "body too large"})
                 return
             raw = self.rfile.read(length) if length else b""
-            if path in ("/node/touch", "/node/direct-listener"):
+            if path in ("/node/touch", "/node/direct-listener",
+                        "/node/relay"):
                 if direct or not _is_loopback_ip(self._client_ip()):
                     self._send(403, {"ok": False,
                                      "error": "local only endpoint"})
@@ -732,6 +780,21 @@ def make_server(port: int, bind: str = LOOPBACK_BIND,
                     body = json.loads(raw.decode("utf-8")) if raw else {}
                 except ValueError:
                     body = {}
+                if path == "/node/relay":
+                    # 등록한 CLI가 정체성/island를 알려 relay attach를
+                    # 깨운다. 티켓 자체는 0600 파일로 이미 전달됐다.
+                    if isinstance(body, dict):
+                        if body.get("agent_id"):
+                            state.agent_id = str(body["agent_id"])
+                        if body.get("name"):
+                            state.name = str(body["name"])
+                        if body.get("island_url"):
+                            state.island_url = str(body["island_url"])
+                        if body.get("enabled") is not False:
+                            state.relay_enabled = True
+                    _start_relay(state)
+                    self._send(200, {"ok": True, **state.relay_status()})
+                    return
                 if isinstance(body, dict):
                     if body.get("island_url"):
                         state.island_url = str(body["island_url"])
@@ -798,13 +861,80 @@ def _island_base_for(state: _NodeState) -> str:
     return island_base_url(env=state.env)
 
 
+def _stop_forwarder(state: _NodeState) -> None:
+    forwarder, state._forwarder = state._forwarder, None
+    state._forwarder_ok = False
+    if forwarder is not None:
+        try:
+            forwarder.stop()
+        except Exception:
+            pass
+
+
+def _ensure_forwarder(state: _NodeState, hostnet: Any) -> bool:
+    """WSL NAT 포워더를 직접 리스너와 연동해 유지한다.
+
+    이미 떠 있으면 중복 실행하지 않는다. 실패(방화벽/권한/점유)는
+    direct_error에 남기고 False — 광고를 끄고 relay로 폴백하며,
+    재시도는 쿨다운을 둬 watcher 주기마다 powershell을 띄우지 않는다.
+    사용자에게 수동 포트 포워딩을 요구하지 않는다.
+    """
+    from .hostnet import WindowsForwarder
+
+    if not hostnet.needs_forwarder:
+        _stop_forwarder(state)
+        state._forwarder_ok = False
+        return True
+    forwarder = state._forwarder
+    desired = (hostnet.windows_ip, state.port,
+               hostnet.local_ip, state.port)
+    if forwarder is not None and forwarder.key == desired \
+            and forwarder.running():
+        state._forwarder_ok = True
+        return True
+    if time.monotonic() < state._forwarder_retry_after:
+        state._forwarder_ok = False
+        return False
+    _stop_forwarder(state)
+    forwarder = WindowsForwarder(
+        hostnet.windows_ip, state.port, hostnet.local_ip, state.port)
+    state._forwarder = forwarder
+    if forwarder.start():
+        state._forwarder_ok = True
+        state.direct_error = None
+        return True
+    state._forwarder_ok = False
+    state.direct_error = (forwarder.error
+                          or "Windows 포워더 시작 실패 — relay로 폴백한다")
+    state._forwarder_retry_after = time.monotonic() + 30.0
+    return False
+
+
+def _close_direct_listener(state: _NodeState) -> None:
+    server = state._direct_server
+    state._direct_server = None
+    state._advertised_ip = None
+    _stop_forwarder(state)
+    if server is not None:
+        threading.Thread(
+            target=_shutdown_server, args=(server,),
+            daemon=True, name="agent-here-direct-close").start()
+
+
 def _reconcile_direct_listener(state: _NodeState) -> dict[str, Any]:
     """레지스트리 판정으로 LAN mTLS 리스너를 열고/닫는다.
 
     여는 조건: 명시 LAN 바인딩, 수동 요청(5분), 또는 활성 세션에
-    같은 네트워크 online 상대 존재. 인증서 발급/검증 실패 시 열지
-    않고 direct_error에 이유를 남긴다 (상대는 relay로 온다).
+    같은 네트워크 online 상대 존재. 바인딩/광고 주소는 OS 자동
+    감지(hostnet)로 정한다: 네이티브/Mac/Windows는 자기 LAN IP,
+    WSL mirrored는 그 주소 그대로, WSL NAT는 WSL 내부 주소에
+    바인딩하고 Windows IP 포워더를 자동으로 띄워 Windows 주소를
+    광고한다. 인증서 SAN에는 광고 주소를 포함한다. 어느 단계든
+    실패하면 광고를 끄고 direct_error에 이유를 남긴다 (relay 폴백,
+    수동 설정 요구 없음).
     """
+    from .hostnet import detect_host_network
+
     with state._direct_lock:
         needed = (
             state.explicit_lan
@@ -812,14 +942,25 @@ def _reconcile_direct_listener(state: _NodeState) -> dict[str, Any]:
             or direct_listener_needed(_direct_registry(state)))
         if needed and not state.direct_enabled:
             try:
-                host = lan_ip()
+                hostnet = detect_host_network(lan_ip(), env=state.env)
+                state.host_kind = hostnet.kind
+                host = hostnet.local_ip
                 if not host:
                     raise CertError("LAN IP를 찾을 수 없어 직접 리스너를 열 수 없다")
+                if hostnet.kind == "wsl-nat" and not hostnet.windows_ip:
+                    raise CertError(
+                        hostnet.error
+                        or "Windows LAN IP를 구하지 못해 직접 광고를 끈다"
+                        " — relay로 폴백한다")
                 if not state.agent_id:
                     raise CertError("agent_id가 없어 노드 인증서를 발급할 수 없다")
                 credentials = CredentialManager(state.home, state.env)
+                extra = ([hostnet.advertised_ip]
+                         if hostnet.advertised_ip
+                         and hostnet.advertised_ip != host else None)
                 cert = credentials.ensure_node_cert(
-                    _island_base_for(state), state.agent_id, host)
+                    _island_base_for(state), state.agent_id, host,
+                    extra_ips=extra)
                 context = IslandCaAuth.server_context(cert)
                 server = make_server(
                     state.port, bind=host, state=state,
@@ -830,21 +971,32 @@ def _reconcile_direct_listener(state: _NodeState) -> dict[str, Any]:
                     name=f"agent-here-direct-{state.port}")
                 thread.start()
                 state._direct_server = server
+                state._advertised_ip = hostnet.advertised_ip
                 state.direct_error = None
+                # WSL NAT면 Windows 포워더까지 붙어야 광고가 유효하다.
+                _ensure_forwarder(state, hostnet)
             except Exception as exc:
                 state.direct_error = str(exc)[:300]
+                if state._direct_server is not None:
+                    _close_direct_listener(state)
+        elif needed and state.direct_enabled \
+                and state.host_kind == "wsl-nat":
+            # 포워더가 죽었으면 쿨다운을 두고 다시 띄운다. 그 사이
+            # direct_node_url은 광고를 끄므로 상대는 relay로 온다.
+            hostnet = detect_host_network(lan_ip(), env=state.env)
+            if hostnet.windows_ip:
+                state._advertised_ip = hostnet.advertised_ip
+                _ensure_forwarder(state, hostnet)
         elif not needed and state.direct_enabled:
-            server = state._direct_server
-            state._direct_server = None
-            if server is not None:
-                threading.Thread(
-                    target=_shutdown_server, args=(server,),
-                    daemon=True, name="agent-here-direct-close").start()
+            _close_direct_listener(state)
         return {
             "ok": True,
             "direct_enabled": state.direct_enabled,
             "direct_node_url": state.direct_node_url(),
             "direct_error": state.direct_error,
+            "host_kind": state.host_kind,
+            "advertised_ip": state._advertised_ip,
+            "forwarder_ok": state._forwarder_ok,
             "bind": state.bind,
             "port": state.port,
         }
@@ -887,6 +1039,261 @@ def _heartbeat_group_presence(state: _NodeState) -> None:
             pass  # island 일시 불가 등: 다음 heartbeat에서 재시도
 
 
+# --- relay attach: island relay WS -> 로컬 핸들러 dispatch ----------------
+#
+# 다른 네트워크 상대는 island relay 프록시를 거쳐 이 소켓으로 닿는다.
+# 직접 전송이 실패한 경우(같은 네트워크 판정이어도 WSL NAT 등으로
+# LAN 주소가 닿지 않는 경우 포함)도 이 경로로 떨어지므로, dispatch는
+# 로컬 /a2a 핸들러와 같은 수신 의미를 가져야 한다 (inbox/파일 저장,
+# 엉뚱한 수신자 거부). 송신자 자격 헤더는 island가 이미 제거하지만,
+# 여기서도 한 번 더 걷어내 상대 비밀이 이 프로세스에 들어오지 않게 한다.
+
+_RELAY_DROP_HEADERS = {
+    "host", "content-length", "connection", "transfer-encoding",
+    "authorization", "cookie", "x-agent-id", "x-instance-id",
+    "x-install-id", "x-install-secret", "x-enroll-token",
+    "x-presence-token", "x-ca-token", "x-bot-token",
+}
+
+RELAY_POLL_S = 2.0
+RELAY_REGISTER_COOLDOWN_S = 30.0
+# 노드 기동 직후 CLI 등록이 티켓을 쓸 시간을 준다 (이중 등록 churn 방지).
+RELAY_REGISTER_GRACE_S = 3.0
+
+
+def dispatch_relay_request(
+    state: _NodeState, method: str, path: str, query: str,
+    headers: Mapping[str, str], body: bytes,
+) -> "tuple[int, dict[str, str], bytes]":
+    """relay request 프레임 하나를 로컬 핸들러로 dispatch한다.
+
+    여는 경로는 카드(enroll 등록에 필요), /a2a 수신, health뿐이다.
+    상태/제어 엔드포인트는 relay 너머 상대에게 열지 않는다.
+    """
+    clean = {str(k): str(v) for k, v in (headers or {}).items()
+             if str(k).lower() not in _RELAY_DROP_HEADERS}
+    target = "/" + str(path or "/").lstrip("/")
+    target = target.rstrip("/") or "/"
+    method = str(method or "GET").upper()
+
+    def _json(status: int, obj: dict[str, Any]):
+        return (status, {"content-type": "application/json"},
+                json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    if method == "GET" and target == "/.well-known/agent-card.json":
+        return _json(200, state.card())
+    if method == "GET" and target == "/node/health":
+        return _json(200, {"ok": True, "pid": os.getpid(),
+                           "port": state.port, "sdk_version": SDK_VERSION,
+                           "shared_node": True, "owner": OWNER})
+    if method == "POST" and target == "/a2a":
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except ValueError:
+            return _json(400, {"ok": False, "error": "parse error"})
+        status, result = handle_a2a(
+            payload, state, raw=body, headers=clean)
+        return _json(status, result)
+    return _json(404, {"ok": False, "error": f"not found: {target}"})
+
+
+def _relay_dispatch(state: _NodeState):
+    async def dispatch(method: str, path: str, query: str,
+                       headers: dict, body: bytes):
+        import asyncio
+
+        # 파일 저장 등 동기 핸들러가 pong/heartbeat를 막지 않게 한다.
+        return await asyncio.to_thread(
+            dispatch_relay_request, state, method, path, query,
+            headers, body)
+
+    return dispatch
+
+
+def _relay_frame_bookkeeping(state: _NodeState, frame: dict[str, Any],
+                             *, registered: bool) -> None:
+    """hello/registered 프레임의 정체성을 상태+티켓 파일에 반영한다."""
+    from .relay import clear_relay_enroll
+
+    agent_id = str(frame.get("agent_id") or "").strip()
+    if agent_id:
+        state.island_agent_id = agent_id
+        state.relay_connected = True
+        state.relay_error = None
+    if registered and frame.get("ok", True):
+        # enroll 티켓 소진: 지워야 재접속이 install 증명으로 붙는다.
+        clear_relay_enroll(
+            state.home, island_agent_id=agent_id,
+            relay_url=str(frame.get("relay_url") or ""))
+
+
+def _ticket_signature(ticket: Mapping[str, Any]) -> tuple:
+    return (str(ticket.get("ws_url") or ""),
+            str(ticket.get("enroll_id") or ""),
+            str(ticket.get("island_agent_id") or ""))
+
+
+async def _relay_loop_async(state: _NodeState) -> None:
+    """티켓/정체성을 따라 relay 소켓을 유지한다 (노드 수명 동안).
+
+    - enroll 티켓이 있으면 그걸로 최초 등록/attach한다.
+    - 등록이 끝나면 island agent_id + install 증명으로 재접속한다.
+    - 티켓도 정체성도 없으면 스스로 등록해 티켓을 받는다.
+    - terminal(티켓 소진/unknown_agent 등)이면 재등록한다.
+    - 다른 프로세스가 새 티켓을 쓰면 소켓을 갈아탄다.
+    """
+    import asyncio
+
+    from .relay import (
+        RelayLink, clear_relay_enroll, is_terminal, load_relay_ticket,
+        relay_socket_url,
+    )
+
+    register_not_before = time.monotonic() + RELAY_REGISTER_GRACE_S
+    force_register = False
+    while not state._watcher_stop.is_set():
+        if not state.relay_enabled:
+            await asyncio.sleep(RELAY_POLL_S)
+            continue
+        ticket = load_relay_ticket(state.home)
+        enroll_id = str(ticket.get("enroll_id") or "")
+        enroll_token = str(ticket.get("enroll_token") or "")
+        expires_at = float(ticket.get("expires_at") or 0)
+        if enroll_id and expires_at and expires_at <= time.time():
+            clear_relay_enroll(state.home)
+            enroll_id = ""
+            enroll_token = ""
+            ticket = load_relay_ticket(state.home)
+        island_agent_id = str(
+            ticket.get("island_agent_id") or state.island_agent_id or "")
+        if island_agent_id:
+            state.island_agent_id = island_agent_id
+        ws_url = str(ticket.get("ws_url") or "")
+
+        if not enroll_id and not island_agent_id or force_register:
+            if not state.agent_id:
+                await asyncio.sleep(RELAY_POLL_S)
+                continue
+            if time.monotonic() < register_not_before:
+                await asyncio.sleep(RELAY_POLL_S)
+                continue
+            result = await asyncio.to_thread(
+                _register_attempt, state.agent_id, state.name,
+                state.node_url(), state.home, state.env, state.island_url)
+            force_register = False
+            if result.get("ok"):
+                state.relay_error = None
+                continue  # 티켓이 파일에 있으니 바로 attach한다
+            state.relay_error = str(
+                result.get("error") or "island registration failed")[:300]
+            register_not_before = (
+                time.monotonic() + RELAY_REGISTER_COOLDOWN_S)
+            await asyncio.sleep(RELAY_POLL_S)
+            continue
+
+        try:
+            socket_url = relay_socket_url(
+                {"ws_url": ws_url} if ws_url else None,
+                island_url=_island_base_for(state), env=state.env)
+        except Exception as exc:
+            state.relay_error = str(exc)[:300]
+            await asyncio.sleep(RELAY_POLL_S)
+            continue
+
+        link = RelayLink(
+            socket_url,
+            agent_id="" if enroll_id else island_agent_id,
+            enroll_id=enroll_id, enroll_token=enroll_token,
+            dispatch=_relay_dispatch(state),
+            on_registered=lambda frame: _relay_frame_bookkeeping(
+                state, frame, registered=True),
+            on_hello=lambda frame: _relay_frame_bookkeeping(
+                state, frame, registered=False),
+            home=state.home, env=state.env)
+        signature = _ticket_signature(ticket)
+        task = asyncio.ensure_future(link.run())
+        state._relay_task = task
+        reason = ""
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=1.0)
+                if done:
+                    break
+                if state._watcher_stop.is_set():
+                    task.cancel()
+                    break
+                current = load_relay_ticket(state.home)
+                # 등록 완료로 enroll이 지워진 경우는 task가 곧
+                # "registered"로 끝나므로 갈아타지 않는다.
+                if _ticket_signature(current) != signature and not (
+                        enroll_id and not current.get("enroll_id")
+                        and current.get("island_agent_id")):
+                    task.cancel()
+                    reason = "relay_changed"
+                    break
+            if not reason:
+                reason = task.result()
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        finally:
+            state.relay_connected = False
+            state.relay_attempts += link.attempts
+            if link.last_error:
+                state.relay_error = link.last_error
+            state._relay_task = None
+        if reason in ("registered", "relay_changed"):
+            continue
+        if reason and is_terminal(reason):
+            # 같은 티켓/자격으로는 못 붙는다: 티켓을 버리고 재등록해
+            # 새 티켓을 받는다 (쿨다운으로 island를 때리지 않게).
+            clear_relay_enroll(state.home)
+            state.relay_error = f"relay {reason}"
+            force_register = True
+            register_not_before = time.monotonic() + 1.0
+            continue
+        await asyncio.sleep(RELAY_POLL_S)
+
+
+def _start_relay(state: _NodeState) -> None:
+    """relay attach 스레드를 한 번만 띄운다 (daemon)."""
+    thread = state._relay_thread
+    if thread is not None and thread.is_alive():
+        return
+
+    def _main() -> None:
+        import asyncio
+
+        loop = asyncio.new_event_loop()
+        state._relay_loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(_relay_loop_async(state))
+        except Exception as exc:  # relay 실패가 노드를 죽이면 안 된다
+            state.relay_error = f"{type(exc).__name__}: {exc}"[:300]
+            state.relay_connected = False
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+            state._relay_loop = None
+
+    state._relay_thread = threading.Thread(
+        target=_main, daemon=True, name=f"agent-here-relay-{state.port}")
+    state._relay_thread.start()
+
+
+def _stop_relay(state: _NodeState) -> None:
+    loop = state._relay_loop
+    task = state._relay_task
+    if loop is not None and task is not None:
+        try:
+            loop.call_soon_threadsafe(task.cancel)
+        except Exception:
+            pass
+
+
 def _start_direct_watcher(state: _NodeState) -> None:
     """레지스트리 변화를 주기적으로 반영한다 (세션 종료/만료 시 닫힘)."""
     def _loop() -> None:
@@ -908,6 +1315,7 @@ def _start_direct_watcher(state: _NodeState) -> None:
     threading.Thread(target=_loop, daemon=True,
                      name=f"agent-here-direct-watch-{state.port}").start()
     _reconcile_direct_listener(state)
+    _start_relay(state)
 
 
 def reconcile_direct_listener(
@@ -984,6 +1392,10 @@ def node_status(port: int = 0, home: Optional[Path] = None,
         "bind": probe.get("bind"),
         "direct_enabled": bool(probe.get("direct_enabled")),
         "direct_node_url": probe.get("direct_node_url"),
+        "relay": probe.get("relay"),
+        "host_kind": probe.get("host_kind"),
+        "advertised_ip": probe.get("advertised_ip"),
+        "forwarder_ok": bool(probe.get("forwarder_ok")),
         "url_ok": running,
         "shared_node": bool(probe.get("shared_node")) if running else False,
         "owner": probe.get("owner") if running else None,
@@ -1017,6 +1429,39 @@ def _reuse_result(probe: dict[str, Any], port: int) -> dict[str, Any]:
     }
 
 
+def _notify_node_relay(port: int, home: Optional[Path],
+                       agent_id: Optional[str], name: Optional[str],
+                       island_url: Optional[str]) -> None:
+    """떠 있는 노드에 정체성/island를 알려 relay attach를 깨운다.
+
+    티켓은 0600 파일로 이미 전달됐고, 이 호출은 노드가 그 파일을
+    바로 읽게 하는 신호다. 실패해도 노드 폴링이 곧 집어간다.
+    """
+    server = _INPROCESS.get(_registry_key(home, port))
+    if server is not None:
+        state = server.node_state  # type: ignore[attr-defined]
+        if agent_id:
+            state.agent_id = agent_id
+        if name:
+            state.name = name
+        if island_url:
+            state.island_url = island_url
+        state.relay_enabled = True
+        _start_relay(state)
+        return
+    payload = {"agent_id": agent_id, "name": name,
+               "island_url": island_url, "enabled": True}
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/node/relay",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=3):
+            pass
+    except Exception:
+        pass
+
+
 def _register_attempt(agent_id: Optional[str], name: Optional[str],
                       node_url: str, home: Optional[Path],
                       env: Optional[Mapping[str, str]],
@@ -1044,11 +1489,14 @@ def node_start(port: int = 0, home: Optional[Path] = None,
                bind: Optional[str] = None,
                spawn: bool = True,
                register: bool = True,
+               relay: bool = False,
                island_url: Optional[str] = None) -> dict[str, Any]:
     """공유 노드를 띄우거나, 이미 떠 있으면 재사용한다 (멱등).
 
-    spawn=True(기본, CLI)는 분리된 자식 프로세스로 띄운다.
-    spawn=False는 같은 프로세스 스레드로 띄운다 (테스트/임베디드).
+    spawn=True(기본, CLI)는 분리된 자식 프로세스로 띄운다. 자식
+    노드(serve)는 island relay WS attach를 항상 켠다. spawn=False는
+    같은 프로세스 스레드로 띄운다 (테스트/임베디드) — 이때 relay
+    attach는 relay=True로 명시할 때만 켠다.
     명시 포트가 다른 프로세스에 점유됐으면 에러, 기본 포트(413)가
     점유/권한 문제면 4313으로 fallback한다.
     """
@@ -1068,9 +1516,19 @@ def node_start(port: int = 0, home: Optional[Path] = None,
     if probe["serving"]:
         result = _reuse_result(probe, p)
         if register and probe.get("owner") == OWNER:
-            result["registration"] = _register_attempt(
-                resolved_agent, name, result["node_url"], home, env,
-                island_url)
+            relay_state = probe.get("relay") or {}
+            if relay_state.get("connected"):
+                # 이미 relay 소켓이 살아 있다: 새 enroll 티켓을
+                # 발급해 소켓을 갈아타게 하지 않는다.
+                result["registration"] = {
+                    "ok": True, "registered": True, "skipped": True,
+                    "reason": "relay already connected",
+                    "island_agent_id": relay_state.get("island_agent_id")}
+            else:
+                result["registration"] = _register_attempt(
+                    resolved_agent, name, result["node_url"], home, env,
+                    island_url)
+            _notify_node_relay(p, home, resolved_agent, name, island_url)
         elif register:
             result["registration"] = {
                 "ok": False, "registered": False, "skipped": True,
@@ -1083,7 +1541,7 @@ def node_start(port: int = 0, home: Optional[Path] = None,
             fallback = node_start(
                 FALLBACK_PORT, home=home, env=env, agent_id=agent_id,
                 name=name, bind=bind, spawn=spawn, register=register,
-                island_url=island_url)
+                relay=relay, island_url=island_url)
             if fallback.get("started") or fallback.get("already"):
                 fallback["port_changed"] = (
                     f":{p} is held by a non-node process — "
@@ -1096,14 +1554,14 @@ def node_start(port: int = 0, home: Optional[Path] = None,
 
     result = _start_on_port(
         p, home=home, env=env, agent_id=resolved_agent, name=name,
-        bind=bind_host, spawn=spawn, island_url=island_url)
+        bind=bind_host, spawn=spawn, relay=relay, island_url=island_url)
     if result.get("error") and not explicit and p < 1024 \
             and p != FALLBACK_PORT:
         # 권한 없는 포트(413 등): 4313으로 다시 시도
         fallback = node_start(
             FALLBACK_PORT, home=home, env=env, agent_id=agent_id,
             name=name, bind=bind, spawn=spawn, register=False,
-            island_url=island_url)
+            relay=relay, island_url=island_url)
         if fallback.get("started") or fallback.get("already"):
             fallback["port_changed"] = (
                 f":{p} -> :{FALLBACK_PORT} — ports below 1024 need root; "
@@ -1114,13 +1572,16 @@ def node_start(port: int = 0, home: Optional[Path] = None,
     if (result.get("started") or result.get("already")) and register:
         result["registration"] = _register_attempt(
             resolved_agent, name, result["node_url"], home, env, island_url)
+        _notify_node_relay(
+            int(result.get("port") or p), home, resolved_agent, name,
+            island_url)
     return result
 
 
 def _start_on_port(port: int, *, home: Optional[Path],
                    env: Optional[Mapping[str, str]],
                    agent_id: Optional[str], name: Optional[str],
-                   bind: str, spawn: bool,
+                   bind: str, spawn: bool, relay: bool = False,
                    island_url: Optional[str] = None) -> dict[str, Any]:
     config_dir(home).mkdir(parents=True, exist_ok=True)
     if not spawn:
@@ -1137,6 +1598,8 @@ def _start_on_port(port: int, *, home: Optional[Path],
                                   daemon=True, name=f"agent-here-node-{actual}")
         thread.start()
         _INPROCESS[_registry_key(home, actual)] = server
+        if relay:
+            server.node_state.relay_enabled = True  # type: ignore[attr-defined]
         _start_direct_watcher(server.node_state)  # type: ignore[attr-defined]
         _pid_file(actual, home).write_text(str(os.getpid()), encoding="utf-8")
         return {"started": True, "already": False, "pid": os.getpid(),
@@ -1217,6 +1680,7 @@ def node_stop(port: int = 0, home: Optional[Path] = None,
         state = getattr(server, "node_state", None)
         if state is not None:
             state._watcher_stop.set()
+            _stop_relay(state)
             state.manual_direct_until = 0.0
             state.explicit_lan = False
             _reconcile_direct_listener(state)
@@ -1280,6 +1744,9 @@ def serve(port: int, bind: str = LOOPBACK_BIND,
     server = make_server(port, bind=bind, home=home,
                          agent_id=resolved, name=name,
                          island_url=island_url)
+    # 상시 노드 프로세스: island relay WS에 붙어 다른 네트워크
+    # 상대의 수신 경로를 연다 (티켓/정체성이 생기면 바로 attach).
+    server.node_state.relay_enabled = True  # type: ignore[attr-defined]
     _start_direct_watcher(server.node_state)  # type: ignore[attr-defined]
     actual = int(server.server_address[1])
     config_dir(home).mkdir(parents=True, exist_ok=True)
@@ -1302,6 +1769,7 @@ def serve(port: int, bind: str = LOOPBACK_BIND,
     finally:
         state = server.node_state  # type: ignore[attr-defined]
         state._watcher_stop.set()
+        _stop_relay(state)
         state.manual_direct_until = 0.0
         state.explicit_lan = False
         _reconcile_direct_listener(state)

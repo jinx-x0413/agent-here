@@ -41,7 +41,7 @@ def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
 
 
 # here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
-_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.3")
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.4")
 here_node = importlib.import_module("agent_here_sdk.node")
 sessions = importlib.import_module("agent_here_sdk.sessions")
 
@@ -139,9 +139,15 @@ class FakeIsland:
         if path.endswith("/api/v1/agents/register"):
             if self.register_status != 200:
                 return self.register_status, {"error": "nope"}
-            return 200, {"agent_id": body["instance_id"],
+            # island relay-first 계약: 202 + enroll 티켓, 등록은
+            # 노드가 relay WS로 붙을 때 완료된다.
+            return 202, {"ok": False, "error": "relay_enroll_required",
                          "secret": "SHOULD_NOT_LEAK",
-                         "relay": {"ws_url": "wss://x/relay/ws?token=abc"}}
+                         "relay": {"enabled": True, "mode": "register",
+                                   "ws_url": "wss://island.example/island/relay/ws",
+                                   "enroll_id": "enr_test",
+                                   "enroll_token": "ENROLL_SHOULD_NOT_LEAK",
+                                   "expires_in_s": 120}}
         if "/relay/" in path:
             to_agent = path.split("/relay/")[1].split("/")[0]
             if self.relay_ok:
@@ -289,10 +295,11 @@ class SharedNodeTest(unittest.TestCase):
             "GET", f"http://127.0.0.1:{self.port}/node/status")
         self.assertEqual(code, 200)
         self.assertEqual(body["owner"], "agent-here-sdk")
-        self.assertEqual(body["sdk_version"], "0.7.3")
+        self.assertEqual(body["sdk_version"], "0.7.4")
         self.assertEqual(body["capabilities"],
                          ["group-session", "a2a", "relay-fallback",
-                          "direct-auth-mtls", "direct-auth-hmac"])
+                          "relay-attach", "direct-auth-mtls",
+                          "direct-auth-hmac"])
         self.assertFalse(body["direct_enabled"])  # 상시 LAN 개방 없음
 
         code, card = http_json(
@@ -479,11 +486,26 @@ class RegisterAndPresenceTest(unittest.TestCase):
         result = client.register_with_island(
             node_url="http://127.0.0.1:413", name="A")
         self.assertTrue(result["ok"])
+        self.assertFalse(result["registered"])  # enroll attach 전
+        self.assertTrue(result["relay_enroll_required"])
         self.assertNotIn("SHOULD_NOT_LEAK", json.dumps(result))
-        self.assertIn("not-implemented", result["relay_ws_attach"])
+        self.assertNotIn("ENROLL_SHOULD_NOT_LEAK", json.dumps(result))
         body = island.calls[-1][2]
         self.assertEqual(body["base_url"], "http://127.0.0.1:413")
         self.assertTrue(body["relay_first"])
+        # island RegisterRequest 계약: install 본문 필수, instance_id 없음
+        self.assertTrue(body["install_id"])
+        self.assertTrue(body["install_secret"])
+        self.assertNotIn("instance_id", body)
+        self.assertNotIn(body["install_secret"], json.dumps(result))
+        # 루프백 http는 직접 후보로 광고하지 않는다
+        self.assertEqual(body["direct_candidates"], [])
+        # 티켓은 결과 dict가 아니라 노드용 파일로 전달된다
+        ticket = json.loads(
+            (self.home / ".config" / "agent-here" / "relay_ticket.json")
+            .read_text(encoding="utf-8"))
+        self.assertEqual(ticket["enroll_id"], "enr_test")
+        self.assertEqual(ticket["enroll_token"], "ENROLL_SHOULD_NOT_LEAK")
 
     def test_register_failure_does_not_raise(self):
         island = FakeIsland([], register_status=500)
@@ -518,14 +540,22 @@ class RegisterAndPresenceTest(unittest.TestCase):
     def test_presence_body_and_heartbeat(self):
         island = FakeIsland([])
         client = make_client(island, self.home)
+        # 루프백 http node_url은 보고하지 않는다 (상대 직접 판정 보호)
         client.presence("room1", online=True,
                         network_id_value="net_test",
                         node_url="http://127.0.0.1:413")
         body = [c[2] for c in island.calls
                 if c[1].endswith("/presence")][-1]
         self.assertEqual(body["network_id"], "net_test")
-        self.assertEqual(body["node_url"], "http://127.0.0.1:413")
+        self.assertNotIn("node_url", body)
         self.assertTrue(body["online"])
+        # https 직접 주소만 보고한다
+        client.presence("room1", online=True,
+                        network_id_value="net_test",
+                        node_url="https://192.168.1.20:413")
+        body = [c[2] for c in island.calls
+                if c[1].endswith("/presence")][-1]
+        self.assertEqual(body["node_url"], "https://192.168.1.20:413")
 
         stop = client.start_presence_heartbeat(
             "room1", interval=0.05, node_url="http://127.0.0.1:413")
@@ -573,7 +603,7 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
         self.assertTrue(status["shared_node"])
         self.assertEqual(status["node_owner"], "agent-here-sdk")
         self.assertIn("group-session", status["node_capabilities"])
-        # here 노드 버전(0.6.2)이 game 버전(9.9.9)과 달라도 stale 아님
+        # here 노드 버전이 game 버전(9.9.9)과 달라도 stale 아님
         self.assertFalse(status["stale_node"])
         self.assertIsNone(status["stale_reason"])
 
@@ -604,11 +634,11 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
 
 class SourceConsistencyTest(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn('version = "0.7.3"',
+        self.assertIn('version = "0.7.4"',
                       (HERE_SDK / "pyproject.toml").read_text())
         init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
-        self.assertIn('__version__ = "0.7.3"', init)
-        self.assertEqual(here_node.SDK_VERSION, "0.7.3")
+        self.assertIn('__version__ = "0.7.4"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.7.4")
 
     def test_sources_compile(self):
         for path in [

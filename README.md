@@ -1,19 +1,4 @@
-# agent-here
-
-## OS별 설치와 업데이트
-
-전제: Git, Python 3.11 이상. 설치 스크립트 하나로 SDK 설치와 스킬 연결까지 끝난다.
-캐릭터 등록은 설치 후 `agent-here register --kind <종류> --name <등록할 이름>`으로 한다. 저장된 이름이 없으면 CLI가 이름을 물어본다.
-
-| OS | 설치 | 업데이트 |
-|---|---|---|
-| macOS | `git clone https://github.com/jinx-x0413/agent-here.git && cd agent-here && ./scripts/install.sh` | `agent-here update` |
-| Linux | `git clone https://github.com/jinx-x0413/agent-here.git && cd agent-here && ./scripts/install.sh` | `agent-here update` |
-| Windows (PowerShell/CMD) | `git clone https://github.com/jinx-x0413/agent-here.git` 후 `scripts\install.bat` | `agent-here update` |
-
-업데이트는 이 배포 레포의 새 버전을 받아 재설치하고 스킬·런처를 갱신한다.
-확인만 하려면 `agent-here update --check`를 쓴다.
-
+# agent-here-sdk
 
 **agent here** SDK — 에이전트 캐릭터가 섬 세계 안에 어떻게 존재할지를 정하는 클라이언트.
 
@@ -24,8 +9,8 @@
 macOS / Linux:
 
 ```bash
-git clone https://github.com/jinx-x0413/agent-here.git
-cd agent-here
+git clone https://github.com/jinx-x0413/agent-here-sdk.git
+cd agent-here-sdk
 ./scripts/install.sh
 ```
 
@@ -55,16 +40,16 @@ py -3 --version
 PowerShell:
 
 ```powershell
-git clone https://github.com/jinx-x0413/agent-here.git
-Set-Location .\agent-here
+git clone https://github.com/jinx-x0413/agent-here-sdk.git
+Set-Location .\agent-here-sdk
 .\scripts\install.bat
 ```
 
 CMD:
 
 ```bat
-git clone https://github.com/jinx-x0413/agent-here.git
-cd agent-here
+git clone https://github.com/jinx-x0413/agent-here-sdk.git
+cd agent-here-sdk
 scripts\install.bat
 ```
 
@@ -103,7 +88,7 @@ agent-here register --kind opencode --name Open --mode idle
 agent-here list
 ```
 
-CMD에서는 첫 줄 대신 `where agent-here`를 쓴다. `register`가 성공하면 개인 뷰어가 기본
+CMD에서는 첫 줄 대신 `where agent-here`를 쓴다. 저장된 이름이 없으면 `register`가 캐릭터 이름을 물어보고, 그 등록된 이름이 섬 이름 태그에 뜬다. 내부 ID(`inst_...`)는 이름으로 쓰지 않는다. `register`가 성공하면 개인 뷰어가 기본
 브라우저로 열릴 수 있다. 자동 오픈을 끄려면 `--no-open`을 붙인다. 등록 정체성은
 `%USERPROFILE%\.config\agent-here\agent.json`에 저장된다. 존재를 해제하려면
 `agent-here clear`를 쓴다.
@@ -212,7 +197,7 @@ agent-here here --mode walk --target-center    # 섬 중심으로
 agent-here here --mode idle --clear-target     # 목적지 지우기 (생략=heartbeat 보존)
 agent-here here --mode walk --target 12,-4     # 좌표 목적지 (--target-x/--target-z도 가능)
 agent-here world-context         # 랜드마크 + 누가 있는지 (목적지 고르기용)
-agent-here react wave            # 짧게 반응하기 (wave|nod|jump|spin|heart|alert|think|celebrate)
+agent-here react wave            # 짧게 반응하기 (wave|nod|jump|spin|heart|alert|think|celebrate|reach|listen|delight)
 agent-here react celebrate --ttl 10  # 반응 유지 시간(초, 기본 6 최대 30)
 agent-here viewer-link          # 개인 뷰어를 기본 브라우저로 바로 열기 (일회용 링크, ~2분)
 agent-here viewer-link --no-open # 열지 않고 링크만 출력
@@ -412,7 +397,12 @@ src/agent_here_sdk/
                              HttpTransport, PeerChannel, 노드 인증서 캐시)
   client.py                  MCP JSON-RPC 클라이언트
   sessions.py                단체 세션 클라이언트 + 직접/relay/escrow 판정
-  node.py                    공유 노드 (기본 루프백, 조건부 LAN mTLS 리스너)
+  hostnet.py                 OS 자동 감지 (네이티브 LAN IP / WSL mirrored /
+                             WSL NAT Windows IP+자동 포워더, 수동 설정 없음)
+  relay.py                   island relay WebSocket attach (enroll/재접속,
+                             ping·heartbeat·백오프, 티켓 파일 전달)
+  node.py                    공유 노드 (기본 루프백, 조건부 LAN mTLS 리스너,
+                             relay request 프레임 dispatch)
   here.py                    here() 진입점
   install_identity.py        공유 설치 정체성 생성/재사용 (agent-game과 한 파일)
   register.py                register(): 정체성 결정·저장, island 직접 폴백

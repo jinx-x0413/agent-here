@@ -16,8 +16,9 @@ mTLS 리스너를 자동으로 연다(사용자가 NODE_BIND를 켤 필요 없�
      -> 상대 노드 {node_url}/a2a 로 mTLS 직접 POST (실선 연결).
         평문 http node_url로는 직접 보내지 않는다 (relay로 떨어진다).
   2. 직접 실패 또는 다른 네트워크
-     -> island 경유 relay 프록시 POST {island}/relay/{agent_id}/a2a
-        (relay WebSocket attach는 미구현 — HTTP 프록시 fallback만 구현)
+     -> island 경유 relay 프록시 POST {island}/relay/{island_agent_id}/a2a
+        (수신 노드는 relay WebSocket에 상시 attach해 request 프레임을
+        로컬 /a2a 핸들러로 dispatch한다 — relay.py)
   3. 상대 sleeping/offline, 또는 relay까지 실패
      -> 서버 에스크로 업로드 + 오프라인 안내 문구 (fallback 명시)
 
@@ -69,7 +70,7 @@ HttpPost = Callable[
     "tuple[int, dict[str, Any]]",
 ]
 
-CAPABILITIES = ["group-session", "a2a", "relay-fallback",
+CAPABILITIES = ["group-session", "a2a", "relay-fallback", "relay-attach",
                 "direct-auth-mtls", "direct-auth-hmac"]
 
 
@@ -167,8 +168,8 @@ def resolve_agent_id(
 def lan_ip() -> Optional[str]:
     """기본 경로로 나가는 인터페이스의 IPv4 주소 (패킷은 보내지 않는다).
 
-    AGENT_HERE_LAN_IP로 명시할 수 있다 (인터페이스가 여럿인 기계에서
-    직접 연결에 쓸 주소를 고를 때).
+    AGENT_HERE_LAN_IP로 명시할 수 있지만 필수는 아니다 — 기본
+    경로는 OS 자동 감지(hostnet)다. 오버라이드는 escape hatch다.
     """
     override = (os.environ.get("AGENT_HERE_LAN_IP") or "").strip()
     if override:
@@ -206,9 +207,31 @@ def network_id_for_ip(ip: str) -> str:
     return f"net_{digest[:16]}"
 
 
-def network_id(ip: Optional[str] = None) -> Optional[str]:
-    """내 network_id. LAN 주소를 못 찾으면 None (전부 같은 망으로 오판 방지)."""
-    addr = ip or lan_ip()
+def advertised_ip(env: Optional[Mapping[str, str]] = None,
+                  discover: bool = True) -> Optional[str]:
+    """상대에게 공개할 내 LAN 주소 (OS 자동 감지, 수동 설정 불필요).
+
+    네이티브/Mac/Windows는 자기 LAN IP, WSL mirrored는 그 주소
+    그대로, WSL NAT는 Windows 호스트 LAN IP다. WSL NAT에서 Windows
+    IP를 못 구하면 None (WSL 내부 주소를 광고하지 않는다).
+    """
+    from .hostnet import cached_windows_ip, detect_host_network
+
+    if discover:
+        return detect_host_network(lan_ip(), env=env).advertised_ip
+    return detect_host_network(
+        lan_ip(), env=env, windows_ip=cached_windows_ip()).advertised_ip
+
+
+def network_id(ip: Optional[str] = None,
+               discover: bool = True) -> Optional[str]:
+    """내 network_id. 광고 주소 서브넷 기준이다.
+
+    WSL NAT에서는 WSL 내부 서브넷이 아니라 Windows LAN 서브넷으로
+    계산해야 같은 LAN 상대와 값이 맞는다. 주소를 못 찾으면 None
+    (전부 같은 망으로 오판 방지).
+    """
+    addr = ip or advertised_ip(discover=discover)
     if not addr:
         return None
     try:
@@ -235,6 +258,27 @@ def local_node_url(port: int, bind: Optional[str] = None) -> str:
 
 
 # --- HTTP 전송 -------------------------------------------------------------
+
+def reportable_node_url(url: Any) -> Optional[str]:
+    """presence에 보고해도 되는 node_url인가: https 직접 주소만.
+
+    루프백 http 주소(http://127.0.0.1:<port>)를 보고하면 상대의
+    직접 전송 판정(https 필수)이 그 값에 걸리고, heartbeat가 https
+    주소를 다시 보고하기 전/실패 시 loopback이 남는다. https라도
+    루프백 호스트면 상대 기계의 자기 자신을 가리키므로 보고하지
+    않는다. 보고할 주소가 없으면 상대는 relay로 온다.
+    """
+    text = str(url or "").strip().rstrip("/")
+    if not text:
+        return None
+    parts = urlsplit(text)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host:
+        return None
+    if host in ("localhost", "::1") or host.startswith("127."):
+        return None
+    return text
+
 
 def _sanitize_register_response(data: dict[str, Any]) -> dict[str, Any]:
     """등록 응답에서 비밀(secret/token)을 걷어낸 요약만 남긴다."""
@@ -641,7 +685,9 @@ class GroupSessionClient:
 
         network_id/node_url을 생략하면 로컬에서 계산/탐지한다
         (node_url은 떠 있는 공유 노드가 있을 때만). 명시적 None이면
-        그 필드를 보내지 않는다.
+        그 필드를 보내지 않는다. node_url은 https 직접 주소만
+        보고한다 — 루프백 http 주소는 상대의 직접 판정을 막을 뿐이라
+        명시로 넘어와도 걸러낸다 (그 경우 상대는 relay로 온다).
         """
         body: dict[str, Any] = {"agent_id": self.agent_id,
                                 "online": bool(online)}
@@ -652,7 +698,8 @@ class GroupSessionClient:
         net = network_id() if network_id_value is ... else network_id_value
         if net:
             body["network_id"] = net
-        url = self._detect_node_url() if node_url is ... else node_url
+        raw_url = self._detect_node_url() if node_url is ... else node_url
+        url = reportable_node_url(raw_url)
         if url:
             body["node_url"] = url
         result = self._request(
@@ -661,7 +708,8 @@ class GroupSessionClient:
             # heartbeat마다 수신 토큰을 갱신해 세션 활성 중에만
             # 직접 수신이 열려 있게 한다 (토큰 회전 경계 포함).
             self._sync_direct(room_id)
-            direct_url = self._reconcile_direct_listener()
+            direct_url = reportable_node_url(
+                self._reconcile_direct_listener())
             if direct_url and direct_url != url:
                 # 같은 네트워크 상대가 있어 LAN mTLS 리스너가 열렸다:
                 # 상대가 직접 닿을 수 있게 https node_url로 다시 보고한다.
@@ -703,8 +751,11 @@ class GroupSessionClient:
             status = node_status(home=self.home, env=self.env)
         except Exception:
             return None
-        if status.get("running") and status.get("node_url"):
-            return str(status["node_url"])
+        if status.get("running"):
+            # 직접 리스너의 https 주소만 보고 대상이다. 루프백
+            # node_url은 reportable_node_url이 걸러낸다.
+            return reportable_node_url(
+                status.get("direct_node_url") or status.get("node_url"))
         return None
 
     def start_presence_heartbeat(
@@ -735,47 +786,97 @@ class GroupSessionClient:
     ) -> dict[str, Any]:
         """POST /api/v1/agents/register 시도. 실패해도 예외를 던지지 않는다.
 
-        카드 URL은 노드 주소(없으면 relay 주소)를 가리킨다. 등록이
-        실패해도 단체 세션 API는 agent_id 기준으로 동작하므로, 호출자는
-        결과를 안내로만 쓰고 계속 진행한다. 응답의 비밀은 버린다.
-        relay WebSocket attach(/relay/ws)는 미구현 — relay는 HTTP
-        프록시 fallback으로만 쓴다.
+        island RegisterRequest 계약: base_url + install_id +
+        install_secret(본문, 등록 enrollment에서만) 필수다. 옛
+        instance_id만 보내면 422로 등록 자체가 안 돼 수신자가 island
+        agent store에 없고 relay가 unknown_agent를 낸다. relay_first면
+        island는 카드를 직접 fetch하지 않고 202 + relay enroll
+        티켓을 주고, 등록은 노드가 relay WebSocket으로 붙어 카드를
+        건네는 순간 완료된다(직접 등록 성공 시에도 attach 티켓이 온다).
+
+        티켓(enroll_token 포함)은 결과 dict에 싣지 않고 0600 티켓
+        파일로 상시 노드에 전달한다 (relay.persist_register_ticket).
+        install_secret도 본문으로만 나가고 결과/로그에 남지 않는다.
+        등록이 실패해도 단체 세션 API는 agent_id 기준으로 동작하므로,
+        호출자는 결과를 안내로만 쓰고 계속 진행한다.
         """
+        from .install_identity import ensure_install_identity
+        from .relay import persist_register_ticket
+
+        try:
+            ident = ensure_install_identity(self.home, self.env)
+        except Exception as exc:
+            return {"ok": False, "registered": False, "error": str(exc),
+                    "note": "island 등록 실패 — 단체 세션은 계속 동작한다"}
         relay_url = f"{self.base}/relay/{quote(self.agent_id, safe='')}"
-        # island RegisterRequest 계약: base_url 필수, relay_first면
-        # island가 카드를 직접 fetch하지 않고 relay enroll 티켓을 준다.
+        direct = reportable_node_url(node_url)
         body: dict[str, Any] = {
-            "base_url": node_url or relay_url,
+            "base_url": node_url or card_url or relay_url,
             "name": name or self.display_name or self.agent_id,
-            "instance_id": self.agent_id,
+            "install_id": ident["install_id"],
+            "install_secret": ident["install_secret"],
             "relay_first": True,
-            "direct_candidates": [node_url] if node_url else [],
+            "reachability": "relay",
+            # 직접 후보는 https 주소만. 루프백 http를 후보로 광고하면
+            # 상대가 닿지도 못할 주소로 직접을 시도한다.
+            "direct_candidates": [direct] if direct else [],
         }
-        body = {k: v for k, v in body.items() if v is not None}
+        if direct:
+            body["direct_base_url"] = direct
         try:
             status, data = self._raw(
                 "POST", "/api/v1/agents/register", body)
         except Exception as exc:
             return {"ok": False, "registered": False, "error": str(exc),
                     "note": "island 등록 실패 — 단체 세션은 계속 동작한다"}
-        if status >= 400 or status == 0:
+        relay_block = data.get("relay") if isinstance(data, dict) else None
+        has_ticket = isinstance(relay_block, dict) and bool(
+            relay_block.get("enroll_id") or relay_block.get("ws_url"))
+        if has_ticket and (status in (202, 502)
+                           or not data.get("ok", True)):
+            # relay-first: 티켓을 노드에 전달하면 노드가 attach해
+            # 등록을 끝낸다. 아직 registered는 아니다.
+            ticket = persist_register_ticket(self.home, relay_block)
+            return {"ok": True, "registered": False,
+                    "relay_enroll_required": True,
+                    "agent_id": self.agent_id,
+                    "island_agent_id": ticket["island_agent_id"],
+                    "base_url": body["base_url"],
+                    "relay_available": ticket["relay_available"],
+                    "relay_mode": ticket["relay_mode"],
+                    "relay_ws_attach": "enroll-ticket-to-node"}
+        if status >= 400 or status == 0 or not data.get("ok", True):
             detail = data.get("error") or data.get("detail") or data
+            # 서버가 요청 본문을 되돌려줘도 비밀이 결과에 남지 않게.
+            detail = str(detail).replace(ident["install_secret"], "<redacted>")
             return {"ok": False, "registered": False,
                     "error": f"HTTP {status}: {detail}",
                     "note": "island 등록 실패 — 단체 세션은 계속 동작한다"}
         summary = _sanitize_register_response(data)
+        island_agent_id = summary["agent_id"]
+        ticket = persist_register_ticket(
+            self.home, relay_block,
+            island_agent_id=str(island_agent_id or ""))
         return {"ok": True, "registered": True,
-                "agent_id": summary["agent_id"] or self.agent_id,
+                "agent_id": self.agent_id,
+                "island_agent_id": island_agent_id,
                 "base_url": body["base_url"],
-                "relay_available": summary["relay_available"],
-                "relay_ws_attach": "not-implemented (HTTP proxy fallback)"}
+                "relay_available": bool(
+                    summary["relay_available"]
+                    or ticket["relay_available"]),
+                "relay_mode": ticket["relay_mode"],
+                "relay_ws_attach": "enroll-ticket-to-node"}
 
-    # -- relay 프록시 fallback --
+    # -- relay 프록시 (수신 노드의 WS attach로 전달된다) --
 
     def relay_a2a(
         self, to_agent_id: str, payload: dict[str, Any],
     ) -> "tuple[int, dict[str, Any]]":
-        """island 경유 relay 프록시로 상대 /a2a에 전달 (WS attach 미구현)."""
+        """island 경유 relay 프록시로 상대 /a2a에 전달.
+
+        island는 상대 노드가 열어 둔 relay WebSocket으로 request
+        프레임을 중계한다 (수신 쪽 attach는 relay.py + node.py).
+        """
         path = f"/relay/{quote(str(to_agent_id), safe='')}/a2a"
         try:
             return self._raw("POST", path, payload)
@@ -907,9 +1008,11 @@ class GroupSessionClient:
         token = str(entry.get("token") or "")
         if not token:
             return None, "no session pair token for direct HMAC"
+        advertised = advertised_ip()
         auth = [
             IslandCaAuth(island_base=self.base, agent_id=self.agent_id,
                          lan_ip=lan_ip() or "127.0.0.1",
+                         extra_ips=[advertised] if advertised else None,
                          peer_agent_id=to_agent_id, timeout=timeout),
             SessionPairHmacAuth(token=token, room_id=room_id,
                                 from_agent_id=self.agent_id,
