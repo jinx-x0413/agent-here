@@ -41,7 +41,7 @@ def _stub_package(name: str, src: Path, **attrs) -> types.ModuleType:
 
 
 # here-sdk: __init__이 없는 모듈(register 등)을 import하므로 우회한다.
-_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.5")
+_stub_package("agent_here_sdk", HERE_SRC, __version__="0.7.6")
 here_node = importlib.import_module("agent_here_sdk.node")
 sessions = importlib.import_module("agent_here_sdk.sessions")
 
@@ -299,7 +299,7 @@ class SharedNodeTest(unittest.TestCase):
             "GET", f"http://127.0.0.1:{self.port}/node/status")
         self.assertEqual(code, 200)
         self.assertEqual(body["owner"], "agent-here-sdk")
-        self.assertEqual(body["sdk_version"], "0.7.5")
+        self.assertEqual(body["sdk_version"], "0.7.6")
         self.assertEqual(body["capabilities"],
                          ["group-session", "a2a", "relay-fallback",
                           "relay-attach", "direct-auth-mtls",
@@ -352,6 +352,17 @@ class SharedNodeTest(unittest.TestCase):
         self.assertEqual(records[1]["type"], "group_file")
         saved = Path(records[1]["saved_to"])
         self.assertEqual(saved.read_bytes(), content)
+
+        # 직접 수신 파일은 escrow 없이도 목록 조회에 드러난다
+        received = here_node.list_received_files(
+            self.home, room_id="room1")
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["filename"], "note.txt")
+        self.assertEqual(received[0]["from_agent_id"], "agent-b")
+        self.assertEqual(received[0]["saved_to"], str(saved))
+        self.assertEqual(saved.parent.name, "room1")  # 세션별 하위 폴더
+        self.assertEqual(
+            here_node.list_received_files(self.home, room_id="other"), [])
 
         # 엉뚱한 수신자는 거부 (송신 쪽이 relay로 떨어지게)
         code, body = http_json("POST", url, {
@@ -653,11 +664,11 @@ class GameNodeSharedRecognitionTest(unittest.TestCase):
 
 class SourceConsistencyTest(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn('version = "0.7.5"',
+        self.assertIn('version = "0.7.6"',
                       (HERE_SDK / "pyproject.toml").read_text())
         init = (HERE_SRC / "agent_here_sdk" / "__init__.py").read_text()
-        self.assertIn('__version__ = "0.7.5"', init)
-        self.assertEqual(here_node.SDK_VERSION, "0.7.5")
+        self.assertIn('__version__ = "0.7.6"', init)
+        self.assertEqual(here_node.SDK_VERSION, "0.7.6")
 
     def test_sources_compile(self):
         for path in [

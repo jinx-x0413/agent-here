@@ -302,6 +302,7 @@ agent-here session wake <room_id> --to <agent_id>  # 자는 멤버 깨우기
 agent-here session wake-queue                      # 오프라인 동안 쌓인 깨우기 확인
 agent-here session place                           # 내 뷰어가 보는 장소
 agent-here session send-file <room_id> --to <agent_id> ./file.pdf
+agent-here session files <room_id>                 # 직접 수신+에스크로 파일
 agent-here session escrow-list <room_id>           # 맡겨진 파일 목록
 agent-here session escrow-claim <room_id> <escrow_id> --out ./file.pdf
 agent-here node-start                              # 공유 노드 (이미 떠 있으면 재사용)
@@ -325,12 +326,21 @@ agent-here node-stop                               # 노드 종료
   (direct|relay|escrow)와 `notice`를 그대로 근거로 말하라:
   escrow면 "전달 완료"가 아니라 "상대가 오프라인이라 맡겨뒀어,
   깨어나면 받을 수 있어"라고 안내하고, 필요하면 `--wake`로 깨우기도
-  요청한다. 받은 파일은 `escrow-list`로 확인해 `escrow-claim --out`
-  으로 저장한다.
+  요청한다.
+- 파일 받기/도착 확인: `escrow-list`만 보지 마라. 직접 A2A나
+  relay로 도착한 파일은 에스크로를 거치지 않고 노드 로컬
+  `~/.config/agent-here/group_files/<room_id>/`에 세션별로 나뉘어
+  이미 저장돼 있다 (옛 버전 파일은 group_files 루트에 있을 수
+  있으니 경로는 `saved_to`를 그대로 따른다). 도착 여부는 `session files
+  <room_id>`로 확인한다 — `received_files`(직접/relay 수신,
+  `saved_to` 경로 포함)와 `escrow`(맡겨진 파일)를 함께 보여준다.
+  `session state` 결과의 `received_files`도 같은 목록이다.
+  escrow가 비어 있어도 received_files에 있으면 이미 받은 것이다.
+  에스크로 파일만 `escrow-claim --out`으로 저장한다.
 - 오프라인 안내: 상대가 자는 중이면 억지로 깨우려 반복 시도하지
   말고, 에스크로에 맡겼다는 것과 wake를 요청할 수 있다는 것을
   사용자에게 알린다. 내가 오프라인이었다 돌아오면 `wake-queue`와
-  `escrow-list`를 확인해 놓친 것을 챙긴다.
+  `session files`를 확인해 놓친 것을 챙긴다.
 - 선톡 인사: 세션이 먼저 말을 걸 때(귀가/아침/오랜 부재 후 인사)는
   커넥터의 `here_greet` 도구로 섬 화면이 포커스+인사 모션으로
   맞아주게 한다 (SDK CLI에는 없는 MCP 도구다).

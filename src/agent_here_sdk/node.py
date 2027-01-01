@@ -118,8 +118,18 @@ def inbox_path(home: Optional[Path] = None) -> Path:
     return here_config_dir(home) / "group_inbox.jsonl"
 
 
-def group_files_dir(home: Optional[Path] = None) -> Path:
-    return here_config_dir(home) / "group_files"
+def group_files_dir(home: Optional[Path] = None,
+                    room_id: Optional[str] = None) -> Path:
+    """수신 파일 폴더. 세션별 하위 폴더로 나눈다.
+
+    room_id가 없으면 group_files 루트(옛 평평한 저장 위치)다.
+    기존 파일은 inbox 기록의 saved_to로 계속 찾을 수 있다.
+    """
+    base = here_config_dir(home) / "group_files"
+    if not room_id:
+        return base
+    segment = re.sub(r"[^A-Za-z0-9._-]+", "_", str(room_id)).strip("._")
+    return base / (segment or "unknown-room")
 
 
 def _pid_file(port: int, home: Optional[Path] = None) -> Path:
@@ -255,6 +265,44 @@ def append_inbox(home: Optional[Path], record: dict[str, Any]) -> Path:
         with path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
     return path
+
+
+def list_received_files(home: Optional[Path] = None,
+                        room_id: Optional[str] = None,
+                        limit: int = 50) -> list[dict[str, Any]]:
+    """직접/relay A2A로 노드에 도착한 파일 목록 (로컬 group inbox).
+
+    escrow와 달리 이 파일들은 이미 로컬 group_files에 저장돼 있다.
+    에이전트가 escrow만 보고 "안 들어왔다"고 하지 않도록, 세션
+    상태/파일 조회에서 이 목록을 함께 드러낸다.
+    """
+    path = inbox_path(home)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    files: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) \
+                or record.get("type") != "group_file":
+            continue
+        if room_id and str(record.get("room_id") or "") != str(room_id):
+            continue
+        files.append({
+            "route": "direct_or_relay",
+            "received_at": record.get("received_at"),
+            "room_id": record.get("room_id"),
+            "from_agent_id": record.get("from_agent_id"),
+            "filename": record.get("filename"),
+            "sha256": record.get("sha256"),
+            "size": record.get("size"),
+            "saved_to": record.get("saved_to"),
+        })
+    return files[-max(0, limit):] if limit else files
 
 
 def _now_iso() -> str:
@@ -653,13 +701,14 @@ def _receive_file(payload: dict[str, Any],
     if expected and expected != digest:
         return 400, {"ok": False, "error": "sha256 mismatch",
                      "expected": expected, "actual": digest}
-    directory = group_files_dir(state.home)
+    room_id = payload.get("room_id") or payload.get("session_id")
+    directory = group_files_dir(state.home, room_id=room_id)
     directory.mkdir(parents=True, exist_ok=True)
     saved = directory / f"{digest[:12]}-{filename}"
     saved.write_bytes(content)
     append_inbox(state.home, {
         "received_at": _now_iso(), "type": "group_file",
-        "room_id": payload.get("room_id") or payload.get("session_id"),
+        "room_id": room_id,
         "from_agent_id": payload.get("from_agent_id"),
         "filename": filename, "sha256": digest, "size": len(content),
         "saved_to": str(saved),

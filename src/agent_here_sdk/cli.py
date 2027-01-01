@@ -36,6 +36,7 @@
     agent-here session send-file <room_id> --to <agent_id> ./file.pdf
     # 파일: 같은 네트워크면 직접 A2A, 다른 네트워크면 relay,
     # 상대 오프라인이면 안내와 함께 서버 에스크로 fallback
+    agent-here session files <room_id>                 # 직접 수신+에스크로 파일
     agent-here session escrow-list <room_id>           # 맡겨진 파일 목록
     agent-here session escrow-claim <room_id> <escrow_id> --out ./file.pdf
     agent-here update            # 클론을 ff-only로 끌어와 재설치
@@ -350,6 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
             ("exit", "뷰어만 방에서 나간다 (멤버십 유지)"),
             ("leave", "방 멤버십을 떠난다"),
             ("state", "멤버 상태/연결/메시지/focus 조회"),
+            ("files", "직접 수신 파일과 에스크로 파일 함께 조회"),
             ("escrow-list", "에스크로에 맡겨진 파일 목록")):
         _p = session_sub.add_parser(_cmd, help=_help)
         _p.add_argument("room_id")
@@ -711,7 +713,22 @@ def _run_session_command(args: argparse.Namespace, home: Optional[Path],
             result, args, home, env, client=client,
             direct_opener=direct_opener, browser_opener=browser_opener)
     if command == "state":
-        return client.state(args.room_id)
+        result = client.state(args.room_id)
+        if isinstance(result, dict):
+            from .node import list_received_files
+            result = {**result,
+                      "received_files": list_received_files(
+                          home, room_id=args.room_id)}
+        return result
+    if command == "files":
+        from .node import list_received_files
+        return {
+            "ok": True,
+            "room_id": args.room_id,
+            "received_files": list_received_files(
+                home, room_id=args.room_id),
+            "escrow": client.escrow_list(args.room_id),
+        }
     if command == "message":
         return client.message(args.room_id, " ".join(args.text))
     if command == "history":

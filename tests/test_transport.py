@@ -248,7 +248,7 @@ def test_mtls_direct_send_and_relay_fallback(tmp_path, monkeypatch):
             filename="doc.txt")
         assert result["route"] == "direct", result
         saved = list((receiver_home / ".config" / "agent-here"
-                      / "group_files").glob("*-doc.txt"))
+                      / "group_files" / "room1").glob("*-doc.txt"))
         assert saved and saved[0].read_bytes() == b"direct-body"
 
         # 인증서 없는 송신자: 발급 실패 -> relay 폴백 (평문 직접 없음)
