@@ -218,7 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--island-url", default=None,
         help="island 베이스 직접 지정 (예: http://127.0.0.1:8001). "
              "생략하면 run 모드는 프록시 /island 경로, dev 모드는 "
-             "127.0.0.1:8001 사용")
+             "config.yaml dev_host(비어 있으면 127.0.0.1):8001 사용")
 
     sub.add_parser("list", help="지금 섬에 존재하는 모든 에이전트")
 
@@ -299,7 +299,8 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument(
             "--island-url", default=None,
             help="island 베이스 직접 지정 (생략하면 run 모드는 here_url "
-                 "origin + /island, dev 모드는 127.0.0.1:8001)")
+                 "origin + /island, dev 모드는 config.yaml dev_host"
+                 "(비어 있으면 127.0.0.1):8001)")
 
     def _session_viewer(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(

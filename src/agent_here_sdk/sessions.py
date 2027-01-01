@@ -23,7 +23,8 @@ mTLS 리스너를 자동으로 연다(사용자가 NODE_BIND를 켤 필요 없�
 
 island 베이스는 run 모드에서 here_url origin + "/island" (endpoints.py의
 here_url에서 파생), dev 모드(RUN_MODE/config run_mode)에서는 개발용
-island http://127.0.0.1:8001 직접이다. --island-url /
+island http://<dev_host>:8001 직접이다(dev_host 비어 있으면
+127.0.0.1). --island-url /
 AGENT_HERE_ISLAND_URL 명시 지정이 그보다 우선한다.
 인증은 transport.AuthenticatedTransport가 강제한다: island/MCP행은
 공유 install identity 단일 형식(Bearer install_secret + X-Install-Id),
@@ -47,7 +48,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote, urlencode, urlsplit
 
-from .endpoints import DEV_ISLAND_URL, load_endpoints, resolve_run_mode
+from .endpoints import load_endpoints, resolve_run_mode
 from .transport import (
     CredentialManager, HttpTarget, HttpTransport, InstallIdentityAuth,
     IslandCaAuth, PeerChannel, SessionPairHmacAuth, TransportError,
@@ -105,8 +106,10 @@ def island_base_url(
         return load_endpoints(env=env).island_base_url()
     # here_url만 넘어온 경우: RUN_MODE=dev면 배포 주소 파생이 아니라
     # 개발용 island를 강제한다 (잘못된 RUN_MODE는 여기서도 실패).
+    # dev_host는 config.yaml에서 읽어야 하므로 endpoints 로더를 거친다
+    # (루프백 상수를 직접 쓰면 다른 PC의 서버를 가리키지 못한다).
     if resolve_run_mode(env=env) == "dev":
-        return DEV_ISLAND_URL
+        return load_endpoints(env=env).island_base_url()
     parts = urlsplit(url)
     if not parts.scheme or not parts.netloc:
         raise SessionError(f"cannot derive island base from here_url: {url!r}")

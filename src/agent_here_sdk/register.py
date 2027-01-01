@@ -14,7 +14,7 @@ agent_id 결정 순서:
 
 전송은 agent-here-mcp의 ``here`` 도구가 1순위다. MCP에 닿지 않으면
 island presence API(run: ``POST {origin}/island/presence`` 프록시 경로,
-dev: ``POST http://127.0.0.1:8001/presence`` 직접)로 보내고 ``via``에
+dev: ``POST http://<dev_host>:8001/presence`` 직접)로 보내고 ``via``에
 ``"island-direct"``라고 표시한다.
 """
 from __future__ import annotations
@@ -191,7 +191,7 @@ def _persist_identity(
 
 
 def _direct_presence_url(endpoints: Endpoints) -> str:
-    # run: {origin}/island/presence, dev: http://127.0.0.1:8001/presence
+    # run: {origin}/island/presence, dev: http://<dev_host>:8001/presence
     return f"{endpoints.island_base_url()}/presence"
 
 
@@ -245,7 +245,7 @@ def _island_base(
         base = island_url.rstrip("/")
         return base, f"{base}/world"
     here_client = client or HereClient()
-    # run: {origin}/island + /island/world, dev: 127.0.0.1:8001 + /world
+    # run: {origin}/island + /island/world, dev: <dev_host>:8001 + /world
     base = here_client.endpoints.island_base_url()
     return base, f"{base}/world"
 
@@ -860,7 +860,8 @@ def viewer_link(
     island_url을 주면 그 베이스(예: http://127.0.0.1:8001) 기준으로
     /viewer/ticket + /world 를 쓰고, 생략하면 run 모드에서는 here_url
     origin의 프록시 경로 /island/viewer/ticket + /island/world, dev
-    모드에서는 개발용 island http://127.0.0.1:8001 기준으로 쓴다.
+    모드에서는 개발용 island http://<dev_host>:8001 기준으로 쓴다
+    (dev_host 비어 있으면 127.0.0.1).
     """
     persisted = load_persisted_identity(home)
     saved_id = persisted.get("agent_id")

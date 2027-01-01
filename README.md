@@ -321,9 +321,13 @@ Pi 호스트: Pi 자체는 `npm install -g --ignore-scripts
 받으면 기본 run이라 배포용 URL을 그대로 쓰고, island는 프록시 경로
 (`{origin}/island`)로 본다. 개발 테스트에서는 `here_url`을 고치지
 말고 `run_mode`만 dev로 바꾼다. 그러면
-here-mcp `http://127.0.0.1:8900/mcp`와 island `http://127.0.0.1:8001`
-직접 주소를 강제 적용한다 — `config.yaml`에 낡은 배포 주소가 남아
-있어도 dev가 우선하므로, 그룹세션/뷰어/등록이 전부 로컬을 본다.
+here-mcp `http://<dev_host>:8900/mcp`와 island
+`http://<dev_host>:8001` 직접 주소를 강제 적용한다 — `config.yaml`에
+낡은 배포 주소가 남아 있어도 dev가 우선하므로, 그룹세션/뷰어/등록이
+전부 dev 서버를 본다. `dev_host`는 `config.yaml` 항목으로 비어 있으면
+`127.0.0.1`(같은 PC)이고, 다른 PC에서 서버 PC의 dev 서버에 붙을 때는
+서버 PC의 내부망 주소를 호스트만(스킴/포트/경로 없이) 적는다. run
+모드에서는 `dev_host`를 무시한다.
 
 ```bash
 # 방법 1 (일회성): RUN_MODE 환경변수로 한 번만 덮는다

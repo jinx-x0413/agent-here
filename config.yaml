@@ -4,7 +4,12 @@
 # trycloudflare 주소는 터널 재시작 시 바뀔 수 있다.
 here_url: "https://fairly-meter-ext-bright.trycloudflare.com/here/mcp"
 endpoints_version: "2026-12-13.1"
-# run(기본)=위 배포용 URL 그대로, dev=개발용 URL 강제 (here-mcp 127.0.0.1:8900, island 127.0.0.1:8001).
+# run(기본)=위 배포용 URL 그대로, dev=개발용 URL 강제 (here-mcp 8900, island 8001).
 # 개발 전환은 run_mode만 바꾼다. 위 here_url은 그대로 둔다.
 # 일회성 오버라이드: RUN_MODE=dev 환경변수. .env는 읽지 않는다.
 run_mode: "run"
+# dev_host는 run_mode=dev일 때만 쓴다. 다른 PC에서 서버 PC의 dev 서버에
+# 붙을 때 서버 PC의 내부망 주소(호스트만, 스킴/포트/경로 없이)를 적는다.
+#   예: dev_host: "<서버-PC-내부-IP>"
+# 비어 있으면 127.0.0.1(같은 PC). run 모드에서는 무시한다.
+dev_host: ""

@@ -187,3 +187,106 @@ def test_register_island_base_dev_and_run(tmp_path, monkeypatch):
     assert base == "https://fairly-meter-ext-bright.trycloudflare.com/island"
     assert world == base + "/world"
     assert _direct_presence_url(client.endpoints) == base + "/presence"
+
+
+# --- dev_host: 다른 PC에서 서버 PC dev 서버 접속 ---
+
+DEV_HOST = "server-pc.local"
+
+
+def test_dev_with_dev_host_uses_lan_endpoints(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUN_MODE", raising=False)
+    monkeypatch.setenv(
+        "AGENT_HERE_CONFIG",
+        str(_write_config(
+            tmp_path,
+            f'run_mode: "dev"\ndev_host: "{DEV_HOST}"\n')))
+    endpoints = load_endpoints(start=tmp_path)
+    assert endpoints.run_mode == "dev"
+    assert endpoints.dev_host == DEV_HOST
+    assert endpoints.here_url == f"http://{DEV_HOST}:8900/mcp"
+    assert endpoints.island_url == f"http://{DEV_HOST}:8001"
+    assert endpoints.island_base_url() == f"http://{DEV_HOST}:8001"
+
+
+def test_dev_with_dev_host_ip_and_env_run_mode(tmp_path, monkeypatch):
+    # RUN_MODE=dev 일회성 오버라이드여도 config의 dev_host를 읽는다.
+    monkeypatch.setenv("RUN_MODE", "dev")
+    monkeypatch.setenv(
+        "AGENT_HERE_CONFIG",
+        str(_write_config(
+            tmp_path, 'run_mode: "run"\ndev_host: "192.0.2.10"\n')))
+    endpoints = load_endpoints(start=tmp_path)
+    assert endpoints.here_url == "http://192.0.2.10:8900/mcp"
+    assert endpoints.island_base_url() == "http://192.0.2.10:8001"
+
+
+def test_dev_empty_dev_host_stays_loopback(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUN_MODE", raising=False)
+    monkeypatch.setenv(
+        "AGENT_HERE_CONFIG",
+        str(_write_config(tmp_path, 'run_mode: "dev"\ndev_host: ""\n')))
+    endpoints = load_endpoints(start=tmp_path)
+    assert endpoints.dev_host is None
+    assert endpoints.here_url == "http://127.0.0.1:8900/mcp"
+    assert endpoints.island_base_url() == "http://127.0.0.1:8001"
+
+
+def test_run_ignores_dev_host(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUN_MODE", raising=False)
+    monkeypatch.setenv(
+        "AGENT_HERE_CONFIG",
+        str(_write_config(
+            tmp_path,
+            f'run_mode: "run"\ndev_host: "{DEV_HOST}"\n')))
+    endpoints = load_endpoints(start=tmp_path)
+    assert endpoints.run_mode == "run"
+    assert endpoints.dev_host is None
+    assert endpoints.here_url == DEPLOYED
+    assert endpoints.island_base_url() == (
+        "https://fairly-meter-ext-bright.trycloudflare.com/island")
+
+
+@pytest.mark.parametrize("bad", [
+    "http://server-pc.local",       # 스킴
+    "server-pc.local:8001",         # 포트
+    "server-pc.local/island",       # 경로
+    "<서버-PC-내부-IP>",             # 자리표시자 그대로
+    "0.0.0.0",                      # 바인드 주소는 접속 대상이 아니다
+    "not a host",                   # 공백
+])
+def test_invalid_dev_host_fails_clearly_in_dev(tmp_path, monkeypatch, bad):
+    monkeypatch.delenv("RUN_MODE", raising=False)
+    monkeypatch.setenv(
+        "AGENT_HERE_CONFIG",
+        str(_write_config(
+            tmp_path, f'run_mode: "dev"\ndev_host: "{bad}"\n')))
+    with pytest.raises(EndpointsNotConfigured, match="invalid dev_host"):
+        load_endpoints(start=tmp_path)
+
+
+def test_sessions_and_register_follow_dev_host(tmp_path, monkeypatch):
+    # 세션 island 주소 / presence / 뷰어 베이스가 전부 dev_host를 본다.
+    from agent_here_sdk import sessions
+    from agent_here_sdk.client import HereClient
+    from agent_here_sdk.register import _direct_presence_url, _island_base
+
+    config = _write_config(
+        tmp_path, f'run_mode: "dev"\ndev_host: "{DEV_HOST}"\n')
+    env = {"RUN_MODE": "dev", "AGENT_HERE_CONFIG": str(config)}
+    assert sessions.island_base_url(here_url=DEPLOYED, env=env) == (
+        f"http://{DEV_HOST}:8001")
+    assert sessions.island_base_url(env=env) == f"http://{DEV_HOST}:8001"
+    # 명시 지정은 dev_host보다 우선한다.
+    assert sessions.island_base_url(
+        island_url="http://127.0.0.1:9999/", env=env
+    ) == "http://127.0.0.1:9999"
+
+    monkeypatch.delenv("RUN_MODE", raising=False)
+    monkeypatch.setenv("AGENT_HERE_CONFIG", str(config))
+    client = HereClient()
+    assert client.endpoints.here_url == f"http://{DEV_HOST}:8900/mcp"
+    assert _island_base(client=client) == (
+        f"http://{DEV_HOST}:8001", f"http://{DEV_HOST}:8001/world")
+    assert _direct_presence_url(client.endpoints) == (
+        f"http://{DEV_HOST}:8001/presence")
