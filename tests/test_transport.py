@@ -273,3 +273,34 @@ def test_mtls_direct_send_and_relay_fallback(tmp_path, monkeypatch):
         assert not info["direct_enabled"]
     finally:
         here_node.node_stop(port=port, home=receiver_home)
+
+
+def test_node_heartbeats_group_presence(tmp_path, monkeypatch):
+    # 입장 시 1회 보고만으로는 island online 창(90초)이 지나 sleeping이
+    # 되고 같은 네트워크 실선이 사라진다. 상시 노드가 레지스트리의
+    # 방마다 presence를 주기 보고해야 한다.
+    sessions.sync_direct_auth(
+        tmp_path, "room1", "agent-a",
+        {"expires_at": time.time() + 3600, "recv": {}},
+        same_network_peers=["agent-b"])
+    calls = []
+
+    class FakeClient:
+        def __init__(self, agent_id, **kwargs):
+            calls.append(("init", agent_id, kwargs))
+
+        def presence(self, room_id, online=True, node_url=None):
+            calls.append(("presence", room_id, online, node_url))
+            return {"ok": True}
+
+    monkeypatch.setattr(here_node, "GroupSessionClient", FakeClient)
+    state = here_node._NodeState(
+        port=free_port(), bind="127.0.0.1", home=tmp_path,
+        agent_id="agent-a", name="A", env={},
+        island_url="https://island.example/island")
+    here_node._heartbeat_group_presence(state)
+    presence = [c for c in calls if c[0] == "presence"]
+    assert len(presence) == 1
+    assert presence[0][1] == "room1" and presence[0][2] is True
+    assert presence[0][3].startswith("http://127.0.0.1:")
+    assert here_node.PRESENCE_HEARTBEAT_INTERVAL_S < 90

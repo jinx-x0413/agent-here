@@ -60,7 +60,7 @@ from urllib.parse import urlsplit
 try:  # 패키지 __init__이 버전을 먼저 정의한다 (full repo)
     from . import __version__ as SDK_VERSION
 except Exception:  # 부분 작업본/스텁 패키지에서 직접 로드될 때
-    SDK_VERSION = "0.7.2"
+    SDK_VERSION = "0.7.3"
 
 from .sessions import (
     GroupSessionClient, SessionError, direct_auth_path, direct_recv_tokens,
@@ -78,6 +78,10 @@ LOOPBACK_BIND = "127.0.0.1"
 FALLBACK_PORT = 4313
 MAX_BODY_BYTES = 32 * 1024 * 1024
 DIRECT_TS_WINDOW_S = 300
+# island online 판정 창(90초)보다 짧게 단체방 presence를 갱신한다.
+# 입장 시 1회 보고만으로는 90초 뒤 sleeping이 되어 같은 네트워크
+# 실선(links)이 사라진다 — 상시 노드가 주기적으로 다시 보고한다.
+PRESENCE_HEARTBEAT_INTERVAL_S = 30.0
 DIRECT_FAIL_LIMIT = 20        # IP당 60초 내 인증 실패 상한
 DIRECT_FAIL_WINDOW_S = 60.0
 
@@ -857,14 +861,49 @@ def _shutdown_server(server: ThreadingHTTPServer) -> None:
         pass
 
 
+def _heartbeat_group_presence(state: _NodeState) -> None:
+    """들어간 단체방마다 presence(online+network_id)를 다시 보고한다.
+
+    CLI create/join/enter는 입장 시 한 번만 보고하는데, island는
+    last_seen 90초를 넘기면 sleeping으로 판정해 같은 네트워크
+    실선까지 지운다. 상대가 초대 코드를 받아 들어오는 사이 먼저
+    들어간 쪽이 이미 sleeping이 되는 게 실선의 실종 원인이었다.
+    상시 노드가 레지스트리에 남은 방마다 주기 보고해 online과
+    network_id를 유지한다. 실패는 다음 주기에 다시 시도한다.
+    """
+    if not state.agent_id:
+        return
+    rooms = (_direct_registry(state).get("rooms") or {})
+    if not rooms:
+        return
+    client = GroupSessionClient(
+        state.agent_id, island_url=_island_base_for(state),
+        home=state.home, env=state.env, display_name=state.name)
+    for room_id in list(rooms):
+        try:
+            client.presence(str(room_id), online=True,
+                            node_url=state.node_url())
+        except Exception:
+            pass  # island 일시 불가 등: 다음 heartbeat에서 재시도
+
+
 def _start_direct_watcher(state: _NodeState) -> None:
     """레지스트리 변화를 주기적으로 반영한다 (세션 종료/만료 시 닫힘)."""
     def _loop() -> None:
+        # 노드 재시작 직후에도 바로 한 번 보고해 sleeping을 풀어준다.
+        last_heartbeat = time.monotonic() - PRESENCE_HEARTBEAT_INTERVAL_S
         while not state._watcher_stop.wait(2.0):
             try:
                 _reconcile_direct_listener(state)
             except Exception:
                 pass
+            if time.monotonic() - last_heartbeat \
+                    >= PRESENCE_HEARTBEAT_INTERVAL_S:
+                last_heartbeat = time.monotonic()
+                try:
+                    _heartbeat_group_presence(state)
+                except Exception:
+                    pass
 
     threading.Thread(target=_loop, daemon=True,
                      name=f"agent-here-direct-watch-{state.port}").start()
